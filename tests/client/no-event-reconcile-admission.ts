@@ -338,6 +338,7 @@ function buildFixture(opts: {
 	// spec's R6.1 alternative form (record preservedUnresolved without
 	// driving `handleRemoteDelete`).
 	const diskMirror = {
+		hasPreservedMove: () => false,
 		isPreservedUnresolved: (p: string) => preservedUnresolved.has(p),
 		clearPreservedUnresolved: (p: string) => {
 			preservedUnresolved.delete(p);
