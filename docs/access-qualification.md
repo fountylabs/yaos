@@ -2,7 +2,7 @@
 
 ## Release status
 
-The packaged Obsidian client passed local qualification on Windows and Android. Both devices used a local OAuth fixture and the production Worker under Wrangler. Hosted Cloudflare Managed OAuth, edge policy and CORS, production cutover and the deployed latency and billing soak are pending. Record those live outcomes in the matrix before publication.
+The packaged Obsidian client passed local qualification on Windows and Android. Both devices used a local OAuth fixture and the production Worker under Wrangler. An in-place upgrade from a populated 0.3.0 Worker also passed under local Wrangler. Hosted Cloudflare Managed OAuth, edge policy and CORS, production cutover and the deployed latency and billing soak are pending. Record those live outcomes in the matrix before publication.
 
 ## Local evidence
 
@@ -32,6 +32,14 @@ On the repackaged client, a controlled Windows edit matched the editor that rema
 After the local Worker restarted with the same store, a post-resume Android edit appeared in the Windows editor and persisted at revision 106. A newly created snapshot listed five notes. The Worker regression suite separately covers reconnect when the previous long poll is still running.
 
 The tested package SHA-256 was `159cd7036e615fd36f96a8d7aa960e17b1a7eb67e65e4937b077379584d56758`. This follow-up used saved grants and covered one writer in a note open on both devices. Attachment restore, fresh sign-in, and simultaneous editing remain in the live procedure.
+
+The Windows and Android retest at `a0a64ffd` verified that editing a preserved conflict copy in a reused tab stayed local. It also verified byte-identical transfer and deletion of a PNG and an uppercase `.MD` attachment. The disposable HTTPS fixture needed `PUT` in its preflight response for those transfers.
+
+### Existing deployment rehearsal
+
+A local checkout of the 0.3.0 deployment was seeded through its original claim, WebSocket and R2 routes. The verified 0.4.0 archive was applied to the checkout. The Wrangler dry run retained the original Worker name, Durable Object class bindings, migration tag and R2 bucket name. When the upgraded Worker opened the same local persistence directory, both Access HTTP clients used the original YAOS token. A legacy note kept its file ID, and the existing attachment and snapshot matched their pre-upgrade checksums. An edit made offline before the upgrade received a durable receipt and reached the other client. The edit and room identity survived a Worker restart.
+
+The rehearsal used synthetic vault data, two HTTP provider instances and a fixture Access issuer. The Windows and Android plugin runs covered the Access transport separately. Repeat settings import, the hostname change and rollback in Obsidian against hosted staging before the production cutover.
 
 ## Live procedure
 
