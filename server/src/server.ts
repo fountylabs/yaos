@@ -1107,7 +1107,24 @@ export class VaultSyncServer extends YServer<Env> {
 				if (result.status === "created") await this.ctx.storage.put("snapshot:daily-created", result.index?.day ?? day);
 				return json(result);
 			}
-			await this.ctx.storage.put(cooldownKey, now + 60_000);
+			// The room cooldown bounds the number of successful writers in
+			// this ledger. An exhausted writer may verify an identical backup
+			// once a minute without taking the room's next creation slot.
+			const hour = Math.floor(now / 3_600_000);
+			const subjectKey = await sha256Hex(new TextEncoder().encode(body?.subject ?? "legacy"));
+			type ManualQuota = { hour: number; counts: Record<string, number>; reuseAfter?: Record<string, number> };
+			const storedQuota = await this.ctx.storage.get<ManualQuota>("snapshot:manual-quota");
+			const quota: ManualQuota = storedQuota?.hour === hour ? storedQuota : { hour, counts: {} };
+			const used = quota.counts[subjectKey] ?? 0;
+			const exhausted = used >= 4;
+			if (exhausted) {
+				const reuseAfter = quota.reuseAfter ?? (quota.reuseAfter = {});
+				if (now < (reuseAfter[subjectKey] ?? 0)) return json({ error: "snapshot_rate_limited" }, 429);
+				reuseAfter[subjectKey] = now + 60_000;
+				await this.ctx.storage.put("snapshot:manual-quota", quota);
+			} else {
+				await this.ctx.storage.put(cooldownKey, now + 60_000);
+			}
 			await this.ensureDocumentLoaded();
 			const vaultId = this.getRoomId();
 			const previous = await getLatestSnapshotIndex(vaultId, bucket);
@@ -1118,14 +1135,7 @@ export class VaultSyncServer extends YServer<Env> {
 					snapshotIdenticalToLatest: true, semanticUnchanged: true,
 				});
 			}
-			// The room cooldown bounds this ledger even with a different
-			// subject on every request. Reuse and failed writes spend no slots.
-			const hour = Math.floor(now / 3_600_000);
-			const subjectKey = await sha256Hex(new TextEncoder().encode(body?.subject ?? "legacy"));
-			const storedQuota = await this.ctx.storage.get<{ hour: number; counts: Record<string, number> }>("snapshot:manual-quota");
-			const quota = storedQuota?.hour === hour ? storedQuota : { hour, counts: {} };
-			const used = quota.counts[subjectKey] ?? 0;
-			if (used >= 4) return json({ error: "snapshot_rate_limited" }, 429);
+			if (exhausted) return json({ error: "snapshot_rate_limited" }, 429);
 			const index = await createSnapshot(this.document, vaultId, bucket, {
 				triggeredBy: body?.device, reason: "manual", pinned: true,
 				prepared,
