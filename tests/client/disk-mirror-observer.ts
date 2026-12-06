@@ -33,7 +33,7 @@
  */
 
 import * as Y from "yjs";
-import type { App } from "obsidian";
+import { type App, TFile } from "obsidian";
 import { DiskMirror } from "../../src/sync/diskMirror";
 import type { EditorBindingManager } from "../../src/sync/editorBinding";
 import type { VaultSync } from "../../src/sync/vaultSync";
@@ -63,7 +63,7 @@ const s = suite("disk-mirror-observer");
 const FILE_PATH = "notes/test.md";
 const FILE_ID = "file-001";
 
-function makeHarness(isPathSyncable: (path: string) => boolean = () => true) {
+function makeHarness(isPathSyncable: (path: string) => boolean = () => true, app: Partial<App> = {}) {
 	const doc = new Y.Doc();
 	const meta = doc.getMap<{ path: string; deleted?: boolean }>("meta");
 	const ytext = doc.getText("content");
@@ -84,7 +84,7 @@ function makeHarness(isPathSyncable: (path: string) => boolean = () => true) {
 		// `undefined`, not `null`: that is what VaultSync.getFileIdForText returns
 		// on a miss, and DiskMirror's caller tests it for truthiness either way.
 		getFileIdForText: (text: Y.Text) => (text === ytext ? FILE_ID : undefined),
-		idToText: { entries: () => new Map([[FILE_ID, ytext]]).entries() },
+		idToText: new Map([[FILE_ID, ytext]]),
 		isFileMetaDeleted: (m: unknown) => isFileMetaDeletedValue(m),
 		// The harness uses the production-style deep semantic observer so nested
 		// Y.Map field mutations reach DiskMirror through the same dual-read path.
@@ -110,10 +110,12 @@ function makeHarness(isPathSyncable: (path: string) => boolean = () => true) {
 
 	const fakeEditorBindings = partialOf<EditorBindingManager>({
 		getLastEditorActivityForPath: () => null,
+		unbindByPath: () => {},
 	});
 
 	const fakeApp = partialOf<App>({
 		workspace: { getActiveViewOfType: () => null },
+		...app,
 	});
 
 	const mirror = new DiskMirror(fakeApp, fakeVaultSync, fakeEditorBindings, false,
@@ -261,15 +263,38 @@ s.section("Test 5: mixed cycle — recovery then provider — only provider trig
 }
 s.section("Excluded Markdown stays outside the remote disk pipeline");
 {
-	const { doc, ytext, fakeProvider, mirror } = makeHarness((path) => path !== FILE_PATH);
+	const { doc, ytext, fakeProvider, mirror } = makeHarness(() => false);
 	mirror.startMapObservers();
 	doc.transact(() => ytext.insert(0, "remote text"), fakeProvider);
 	s.check(debounceTimerCount(mirror) === 0, "remote note update schedules no write");
 	await mirror.flushWrite(FILE_PATH);
-	await mirror["handleRemoteRename"](FILE_PATH, "notes/allowed.md");
-	await mirror["handleRemoteRename"]("notes/allowed.md", FILE_PATH);
+	await mirror["handleRemoteRename"](FILE_PATH, "notes/also-excluded.md", FILE_ID);
 	await mirror["handleRemoteDelete"](FILE_PATH);
 	s.check(writeQueueSize(mirror) === 0, "reconciliation, rename and delete skip before touching the vault");
+	doc.destroy();
+}
+s.section("Remote rename across the receiver's exclusion boundary");
+for (const locallyModified of [false, true]) {
+	const file = new TFile();
+	let trashed = false;
+	const excludedPath = "private/note.md";
+	const { doc, ytext, mirror } = makeHarness((path) => path !== excludedPath, partialOf<App>({
+		vault: {
+			getAbstractFileByPath: (path) => {
+				if (path !== FILE_PATH) throw new Error("Excluded path reached the vault");
+				return file;
+			},
+			read: async () => locallyModified ? "unsynced edit" : "synced note",
+		},
+		fileManager: { trashFile: async () => { trashed = true; } },
+	}));
+	ytext.insert(0, "synced note");
+	await mirror["handleRemoteRename"](FILE_PATH, excludedPath, FILE_ID);
+	s.check(trashed === !locallyModified, "only an unchanged replica is trashed");
+	s.check(mirror.isPreservedUnresolved(FILE_PATH) === locallyModified, "local changes stay on disk without automatic re-import");
+	await mirror["handleRemoteRename"](excludedPath, FILE_PATH, FILE_ID);
+	s.check(debounceTimerCount(mirror) === 1, "move into an allowed folder queues the destination");
+	clearTimers(mirror);
 	doc.destroy();
 }
 await s.done();

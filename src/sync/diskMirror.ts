@@ -234,6 +234,7 @@ export class DiskMirror {
 							void this.handleRemoteRename(
 								change.previousPath,
 								change.nextPath,
+								change.fileId,
 							);
 						}
 						break;
@@ -648,7 +649,7 @@ export class DiskMirror {
 
 	private async handleRemoteDelete(
 		path: string,
-		options: { baselineText?: string | null } = {},
+		options: { baselineText?: string | null; movedOutsideSync?: boolean } = {},
 	): Promise<void> {
 		if (!this.canMaterialize(path)) return;
 		const normalized = normalizePath(path);
@@ -694,9 +695,11 @@ export class DiskMirror {
 						try {
 							const diskContent = await this.app.vault.read(file);
 							if (diskContent !== lastKnownContent) {
-								// Known baseline exists, local file differs → known dirty.
-								// Preserve and revive: local dirty work wins over remote delete.
-								decision = { kind: "preserve-revive", diskContent };
+								// Keep dirty edits. A move outside sync must not recreate the old path.
+								decision = options.movedOutsideSync
+									? { kind: "preserve-unresolved" }
+									: { kind: "preserve-revive", diskContent };
+								if (options.movedOutsideSync) unresolvedReason = "remote-move-local-copy";
 								this.trace?.("disk", "remote-delete-conflict-preserved", {
 									path,
 									normalizedPath: normalized,
@@ -832,10 +835,8 @@ export class DiskMirror {
 							});
 						}
 					}
-				// kind === "preserve-unresolved": file stays on disk, tombstone
-				// remains in CRDT. The file is NOT auto-revived by later
-				// reconcile/import passes; explicit user action or a future
-				// remote event is required to resolve the limbo state.
+				// Preserve the disk copy and block automatic re-import until a
+				// user action or a later remote event resolves the path.
 				if (decision.kind === "preserve-unresolved") {
 					this._flightEventHandler?.({
 						priority: "critical",
@@ -874,6 +875,9 @@ export class DiskMirror {
 						this.onPreservedUnresolvedChanged?.();
 					}
 			} catch (err) {
+				if (options.movedOutsideSync) {
+					this.recordPreservedUnresolved(normalized, "remote-move-local-copy");
+				}
 				console.error(
 					`[yaos] handleRemoteDelete failed for "${path}":`,
 					err,
@@ -882,8 +886,17 @@ export class DiskMirror {
 		}
 	}
 
-	private async handleRemoteRename(oldPath: string, newPath: string): Promise<void> {
-		if (!this.canMaterialize(oldPath) || !this.canMaterialize(newPath)) return;
+	private async handleRemoteRename(oldPath: string, newPath: string, fileId: string): Promise<void> {
+		if (!this.canMaterialize(oldPath)) {
+			this.scheduleWrite(newPath);
+			return;
+		}
+		if (!this.canMaterialize(newPath)) {
+			const text = this.vaultSync.idToText.get(fileId);
+			const baselineText = text && text.length <= this.getMaxFileBytes() ? yTextToString(text) : null;
+			await this.handleRemoteDelete(oldPath, { baselineText, movedOutsideSync: true });
+			return;
+		}
 		const oldNormalized = normalizePath(oldPath);
 		const newNormalized = normalizePath(newPath);
 		if (oldNormalized === newNormalized) return;
