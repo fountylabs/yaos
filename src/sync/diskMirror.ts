@@ -553,6 +553,7 @@ export class DiskMirror {
 		try {
 			const existing = this.app.vault.getAbstractFileByPath(normalized);
 			if (existing instanceof TFile) {
+				if (this.hasPreservedMove(normalized)) return;
 				const currentContent = await this.app.vault.read(existing);
 				if (currentContent === content) {
 					this.log(`flushWrite: "${path}" unchanged, skipping`);
@@ -677,6 +678,10 @@ export class DiskMirror {
 		});
 		const file = this.app.vault.getAbstractFileByPath(normalized);
 		if (file instanceof TFile) {
+				if (options.movedOutsideSync) {
+					this.recordPreservedUnresolved(normalized, "remote-move-local-copy");
+					this.editorBindings.unbindByPath(normalized);
+				}
 				try {
 					// Remote delete decision: determine whether to delete, preserve+revive,
 					// or preserve without reviving. Three-way decision avoids conflating
@@ -765,13 +770,11 @@ export class DiskMirror {
 						// Unbind editor before suppressed delete so the vault `delete` event
 						// (which skips unbind due to suppression) doesn't leave a stale binding.
 						this.editorBindings.unbindByPath(normalized);
-						// If this path was previously preserved-unresolved but now
-						// we have a baseline proving it's clean, clear the marker.
-						if (this.preservedUnresolved.resolve(normalized)) {
-							this.onPreservedUnresolvedChanged?.();
-						}
 						this.suppressDelete(path);
 					const deleteMode = await this.deleteLocalReplica(file);
+					if (this.preservedUnresolved.resolve(normalized)) {
+						this.onPreservedUnresolvedChanged?.();
+					}
 					this.trace?.("disk", "remote-delete-applied", {
 						path,
 						deleteMode,
@@ -867,17 +870,11 @@ export class DiskMirror {
 							this.openWriteTimers.delete(normalized);
 						}
 						this.editorBindings.unbindByPath(normalized);
-						this.preservedUnresolved.record({
-							path: normalized,
-							kind: "markdown",
-							reason: unresolvedReason ?? "unknown",
-						});
-						this.onPreservedUnresolvedChanged?.();
+						if (!options.movedOutsideSync) {
+							this.recordPreservedUnresolved(normalized, unresolvedReason ?? "unknown");
+						}
 					}
 			} catch (err) {
-				if (options.movedOutsideSync) {
-					this.recordPreservedUnresolved(normalized, "remote-move-local-copy");
-				}
 				console.error(
 					`[yaos] handleRemoteDelete failed for "${path}":`,
 					err,
@@ -1015,6 +1012,10 @@ export class DiskMirror {
 	 */
 	isPreservedUnresolved(path: string): boolean {
 		return this.preservedUnresolvedPaths.has(normalizePath(path));
+	}
+
+	hasPreservedMove(path: string): boolean {
+		return this.preservedUnresolved.get(path)?.reason === "remote-move-local-copy";
 	}
 
 	/**

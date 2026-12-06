@@ -194,7 +194,10 @@ s.section("Test 3: reconciliation safety brake leaves blocked overwrites unindex
 			excludePatterns: [],
 		}),
 		getVaultSync: () => vaultSync,
-		getDiskMirror: () => fixture<DiskMirror>({ flushWrite: async (path: string) => { flushed.push(path); } }),
+		getDiskMirror: () => fixture<DiskMirror>({
+			flushWrite: async (path: string) => { flushed.push(path); },
+			hasPreservedMove: () => false,
+		}),
 		getBlobSync: () => null,
 		getEditorBindings: () => null,
 		getDiskIndex: () => diskIndex,
@@ -298,7 +301,10 @@ s.section("Test 4: second reconcile reads blocked paths again");
 			excludePatterns: [],
 		}),
 		getVaultSync: () => vaultSync,
-		getDiskMirror: () => fixture<DiskMirror>({ flushWrite: async (path: string) => { flushed.push(path); } }),
+		getDiskMirror: () => fixture<DiskMirror>({
+			flushWrite: async (path: string) => { flushed.push(path); },
+			hasPreservedMove: () => false,
+		}),
 		getBlobSync: () => null,
 		getEditorBindings: () => null,
 		getDiskIndex: () => diskIndex,

@@ -490,8 +490,9 @@ export class ReconciliationController {
 					excludedCount++;
 					continue;
 				}
-				eligibleFiles.push(file);
 				diskPresentPaths.add(file.path);
+				if (diskMirror.hasPreservedMove(file.path)) continue;
+				eligibleFiles.push(file);
 			}
 
 			let changed: TFile[] = [];

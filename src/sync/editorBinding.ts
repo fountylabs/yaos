@@ -154,6 +154,7 @@ export class EditorBindingManager {
 		private trace?: TraceRecord,
 		private recordFlightPathEvent?: (event: ProductFlightPathEventInput) => void,
 		private readonly bindingPropagationGate?: BindingPropagationGate,
+		private readonly hasPreservedMove: (path: string) => boolean = () => false,
 	) {
 		this.debug = debug;
 		// Register the reconfigure hook so the harness can trigger CM extension
@@ -1413,7 +1414,7 @@ export class EditorBindingManager {
 		reason: string,
 	): BindingTarget | null {
 		const file = view.file;
-		if (!file) return null;
+		if (!file || this.hasPreservedMove(file.path)) return null;
 
 		const existingText = this.vaultSync.getTextForPath(file.path);
 		if (existingText) {

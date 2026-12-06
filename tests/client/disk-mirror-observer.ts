@@ -280,6 +280,7 @@ s.section("Remote rename across the receiver's exclusion boundary");
 for (const locallyModified of [false, true]) {
 	const file = new TFile();
 	let trashed = false;
+	let diskContent = locallyModified ? "unsynced edit" : "synced note";
 	const excludedPath = "private/note.md";
 	const { doc, ytext, mirror } = makeHarness((path) => path !== excludedPath, partialOf<App>({
 		vault: {
@@ -287,7 +288,8 @@ for (const locallyModified of [false, true]) {
 				if (path !== FILE_PATH) throw new Error("Excluded path reached the vault");
 				return file;
 			},
-			read: async () => locallyModified ? "unsynced edit" : "synced note",
+			read: async () => diskContent,
+			modify: async (_file, content) => { diskContent = content; },
 		},
 		fileManager: { trashFile: async () => { trashed = true; } },
 	}));
@@ -297,6 +299,11 @@ for (const locallyModified of [false, true]) {
 	s.check(mirror.isPreservedUnresolved(FILE_PATH) === locallyModified, "local changes stay on disk without automatic re-import");
 	await mirror["handleRemoteRename"](excludedPath, FILE_PATH, FILE_ID);
 	s.check(debounceTimerCount(mirror) === 1, "move into an allowed folder queues the destination");
+	if (locallyModified) {
+		await mirror.flushWrite(FILE_PATH, true);
+		s.check(diskContent === "unsynced edit", "a returning note cannot overwrite the preserved local copy");
+		s.check(mirror.hasPreservedMove(FILE_PATH), "the preserved copy remains protected after the return");
+	}
 	clearTimers(mirror);
 	doc.destroy();
 }
