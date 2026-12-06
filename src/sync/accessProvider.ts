@@ -6,6 +6,7 @@ import {
 	decodeExchangeResponse, encodeExchangeRequest, payloadSha256,
 	type ExchangeRequest, type ExchangeResponse, type UploadAck,
 } from "@shared/accessExchange";
+import { readAccessResponse } from "../auth/accessHttp";
 import { isAckTrackedLocalOrigin } from "./ackOrigins";
 import { SCHEMA_VERSION } from "./schema";
 
@@ -305,14 +306,16 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 
 	private async bootstrap(generation: number, signal: AbortSignal): Promise<void> {
 		const response = await this.options.request("/api/capabilities", { signal });
-		if (!response.ok || !response.headers.get("Content-Type")?.startsWith("application/json")) {
-			throw new AccessSyncError(response.status === 404 ? "update_required" : "server_unavailable");
-		}
 		const capabilities: {
 			authMode?: string;
 			schemaVersion?: number;
 			httpSync?: { protocolVersion?: number; maxUpdateBytes?: number; maxWaitMs?: number };
-		} | null = await response.json();
+		} | null = await readAccessResponse(response, async (res) => {
+			if (!res.ok || !res.headers.get("Content-Type")?.startsWith("application/json")) {
+				throw new AccessSyncError(res.status === 404 ? "update_required" : "server_unavailable");
+			}
+			return await res.json();
+		});
 		this.requireCurrent(generation, signal);
 		const limits = capabilities?.httpSync;
 		const maxUpdate = limits?.maxUpdateBytes ?? 0;
@@ -371,15 +374,17 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 			method: "POST", signal, body: encodeExchangeRequest(request),
 			headers: { "Content-Type": ACCESS_SYNC_MEDIA_TYPE, Accept: ACCESS_SYNC_MEDIA_TYPE },
 		});
-		if (!response.ok) {
-			if (response.headers.get("Content-Type")?.startsWith("application/json")) {
-				const body: { error?: string } | null = await response.json();
-				if (body?.error && WIRE_ERRORS.has(body.error)) throw new AccessSyncError(body.error);
+		return await readAccessResponse(response, async (res) => {
+			if (!res.ok) {
+				if (res.headers.get("Content-Type")?.startsWith("application/json")) {
+					const body: { error?: string } | null = await res.json();
+					if (body?.error && WIRE_ERRORS.has(body.error)) throw new AccessSyncError(body.error);
+				}
+				throw new AccessSyncError(res.status === 404 ? "update_required" : "server_unavailable");
 			}
-			throw new AccessSyncError(response.status === 404 ? "update_required" : "server_unavailable");
-		}
-		if (response.headers.get("Content-Type") !== ACCESS_SYNC_MEDIA_TYPE) throw new AccessSyncError("invalid_response");
-		return decodeExchangeResponse(await readFrame(response));
+			if (res.headers.get("Content-Type") !== ACCESS_SYNC_MEDIA_TYPE) throw new AccessSyncError("invalid_response");
+			return decodeExchangeResponse(await readFrame(res));
+		});
 	}
 
 	private accept(request: ExchangeRequest, reply: ExchangeResponse, bootstrap: boolean, requestedRevision?: number): void {

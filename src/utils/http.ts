@@ -1,5 +1,6 @@
 import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsidian";
-import { AccessError, accessFetch, assertCurrentAccessResponse } from "../auth/accessHttp";
+import { AccessError, accessFetch, readAccessResponse } from "../auth/accessHttp";
+import { joinAbortSignals } from "./abort";
 
 declare const __YAOS_QA_HARNESS_ENABLED__: boolean;
 
@@ -23,30 +24,25 @@ export async function scopedHttp<T>(
 	timeoutMs = 30_000,
 ): Promise<T> {
 	const controller = new AbortController();
+	const scope = joinAbortSignals(controller.signal, init.signal);
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	try {
 		const request = {
 			...init,
-			signal: init.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal,
+			signal: scope.signal,
 		};
 		const requestResource = () => accessFetch(host, path, token, request);
 		const response = typeof __YAOS_QA_HARNESS_ENABLED__ !== "undefined" && __YAOS_QA_HARNESS_ENABLED__
 			? await requestLocalQa(host, path, token, request, requestResource)
 			: await requestResource();
-		try {
-			const data = await read(response);
-			assertCurrentAccessResponse(response);
-			return data;
-		} catch (error) {
-			assertCurrentAccessResponse(response);
-			throw error;
-		}
+		return await readAccessResponse(response, read);
 	} catch (error) {
 		if (controller.signal.aborted) throw new AccessError("network");
 		if (error instanceof SyntaxError) throw new AccessError("invalid_response");
 		throw error;
 	} finally {
 		clearTimeout(timer);
+		scope.release();
 	}
 }
 

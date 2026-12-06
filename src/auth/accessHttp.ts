@@ -1,3 +1,4 @@
+import { joinAbortSignals } from "../utils/abort";
 import type { AccessAuth } from "./accessAuth";
 import { AccessError } from "./accessError";
 import { httpsOrigin, record } from "./accessProvider";
@@ -9,7 +10,7 @@ const VAULT_RESOURCES = new Set(["sync", "blobs", "snapshots", "debug"]);
 
 type Binding = { auth: AccessAuth; getYaosToken: () => string };
 let binding: Binding | undefined;
-const responseFences = new WeakMap<Response, () => void>();
+const responseScopes = new WeakMap<Response, { ensureCurrent: () => void; release: () => void }>();
 
 export function installAccessHttp(auth: AccessAuth, getYaosToken: () => string): () => void {
 	const installed = binding = { auth, getYaosToken };
@@ -18,8 +19,16 @@ export function installAccessHttp(auth: AccessAuth, getYaosToken: () => string):
 	};
 }
 
-export function assertCurrentAccessResponse(response: Response): void {
-	responseFences.get(response)?.();
+/** Keep cancellation and profile fencing active until the reader finishes. */
+export async function readAccessResponse<T>(response: Response, read: (response: Response) => Promise<T> | T): Promise<T> {
+	const scope = responseScopes.get(response);
+	try {
+		return await read(response);
+	} finally {
+		scope?.release();
+		responseScopes.delete(response);
+		scope?.ensureCurrent();
+	}
 }
 
 function replayBody(body: BodyInit | null | undefined, headers: Headers): BodyInit | Promise<Blob> | null | undefined {
@@ -80,17 +89,15 @@ export async function accessFetch(host: string, path: string, yaosToken: string,
 	const origin = httpsOrigin(host);
 	const session = installed.auth.sessionFor(origin);
 	const url = resourceUrl(origin, path, session.profile.vaultId);
-	const signal = init.signal ? AbortSignal.any([session.signal, init.signal]) : session.signal;
+	const originalHeaders = new Headers(init.headers);
+	const scope = joinAbortSignals(session.signal, init.signal);
+	const { signal } = scope;
 	const ensureCurrent = () => {
 		if (signal.aborted || installed !== binding) throw new AccessError("stale_session");
 		if (!yaosToken || yaosToken !== installed.getYaosToken()) throw new AccessError("yaos_token_rejected");
 	};
-	ensureCurrent();
-	const originalHeaders = new Headers(init.headers);
-	const request = { ...init, body: await replayBody(init.body, originalHeaders) };
-	ensureCurrent();
+	const send = async (token: string, body: BodyInit | null | undefined) => {
 
-	const send = async (token: string) => {
 		ensureCurrent();
 		const headers = new Headers(originalHeaders);
 		try {
@@ -103,7 +110,8 @@ export async function accessFetch(host: string, path: string, yaosToken: string,
 		let response: Response;
 		try {
 			response = await fetch(url, {
-				...request,
+				...init,
+				body,
 				headers,
 				signal,
 				mode: "cors",
@@ -124,22 +132,32 @@ export async function accessFetch(host: string, path: string, yaosToken: string,
 		if (response.ok && response.headers.get("content-type")?.includes("text/html")) {
 			throw new AccessError("invalid_response");
 		}
-		responseFences.set(response, ensureCurrent);
 		return response;
 	};
 
-	let token = await installed.auth.tokenFor(session.signal);
-	let response = await send(token);
-	if (response.status !== 401 && response.status !== 403) return response;
-	let reason = await denial(response, origin);
-	ensureCurrent();
-	if (reason !== "refresh") throw new AccessError(reason);
-
-	token = await installed.auth.tokenFor(session.signal, token);
-	response = await send(token);
-	if (response.status !== 401 && response.status !== 403) return response;
-	reason = await denial(response, origin);
-	ensureCurrent();
-	if (reason === "refresh") await installed.auth.noteAccessRejection(session.signal, token);
-	throw new AccessError(reason === "refresh" ? "sign_in_required" : reason);
+	try {
+		ensureCurrent();
+		const body = await replayBody(init.body, originalHeaders);
+		ensureCurrent();
+		let token = await installed.auth.tokenFor(session.signal);
+		let response = await send(token, body);
+		if (response.status === 401 || response.status === 403) {
+			let reason = await denial(response, origin);
+			ensureCurrent();
+			if (reason !== "refresh") throw new AccessError(reason);
+			token = await installed.auth.tokenFor(session.signal, token);
+			response = await send(token, body);
+			if (response.status === 401 || response.status === 403) {
+				reason = await denial(response, origin);
+				ensureCurrent();
+				if (reason === "refresh") await installed.auth.noteAccessRejection(session.signal, token);
+				throw new AccessError(reason === "refresh" ? "sign_in_required" : reason);
+			}
+		}
+		responseScopes.set(response, { ensureCurrent, release: scope.release });
+		return response;
+	} catch (error) {
+		scope.release();
+		throw error;
+	}
 }

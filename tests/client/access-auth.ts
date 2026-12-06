@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { AccessAuth } from "../../src/auth/accessAuth";
-import { AccessError, accessFetch, installAccessHttp } from "../../src/auth/accessHttp";
+import { AccessError, accessFetch, installAccessHttp, readAccessResponse } from "../../src/auth/accessHttp";
 import { ACCESS_REDIRECT_URI, AccessProvider, type AccessProfile } from "../../src/auth/accessProvider";
 import { suite } from "../harness";
 
@@ -97,6 +97,32 @@ function fixture(options?: { requireIssuer?: boolean; tokenEndpoint?: string }) 
 }
 
 const isAccessError = (code: AccessError["code"]) => (error: unknown) => error instanceof AccessError && error.code === code;
+
+s.test("default OAuth fetch uses a valid Window receiver", async () => {
+	const originalFetch = globalThis.fetch;
+	try {
+		globalThis.fetch = async function (this: unknown, request) {
+			assert(this === undefined || this === globalThis);
+			if (String(request) === profile.resource + metadataPath) {
+				return json({ resource: profile.resource, authorization_servers: [profile.issuer] });
+			}
+			assert.equal(String(request), profile.issuer + issuerPath);
+			return json({
+				issuer: profile.issuer,
+				authorization_endpoint: authorization,
+				token_endpoint: tokenEndpoint,
+				response_types_supported: ["code"],
+				code_challenge_methods_supported: ["S256"],
+				grant_types_supported: ["authorization_code", "refresh_token"],
+				token_endpoint_auth_methods_supported: ["none"],
+			});
+		};
+		const endpoints = await new AccessProvider().discover(profile, new AbortController().signal);
+		assert.equal(endpoints.token, tokenEndpoint);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
 
 s.test("PKCE, resource, exact redirect, issuer and vault are bound to a one-use login", async () => {
 	const f = fixture();
@@ -412,6 +438,45 @@ s.test("a late resource response after logout is fenced even if the adapter fulf
 		response.resolve(json({ receipt: "old" }));
 		await pending;
 	} finally {
+		globalThis.fetch = originalFetch;
+		unbind();
+		f.auth.dispose();
+	}
+});
+
+s.test("without AbortSignal.any, caller cancellation and logout fence body reads until completion", async () => {
+	const originalAny = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+	const originalFetch = globalThis.fetch;
+	const f = fixture();
+	await f.login();
+	const unbind = installAccessHttp(f.auth, () => "app-token");
+	try {
+		Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+		let requestSignal: AbortSignal | null | undefined;
+		globalThis.fetch = async (_request, init) => {
+			requestSignal = init?.signal;
+			return json({ ok: true });
+		};
+		const controller = new AbortController();
+		const response = await accessFetch(profile.resource, resourcePath, "app-token", { signal: controller.signal });
+		await readAccessResponse(response, (res) => res.text());
+		controller.abort();
+		assert.equal(requestSignal?.aborted, false, "completed reads release their listeners");
+
+		for (const source of ["caller", "logout"]) {
+			const caller = new AbortController();
+			const pendingResponse = await accessFetch(profile.resource, resourcePath, "app-token", { signal: caller.signal });
+			const body = deferred<string>();
+			const pendingRead = assert.rejects(readAccessResponse(pendingResponse, () => body.promise), isAccessError("stale_session"));
+			if (source === "caller") caller.abort();
+			else await f.auth.signOut();
+			assert.equal(requestSignal?.aborted, true);
+			body.resolve("late");
+			await pendingRead;
+		}
+	} finally {
+		if (originalAny) Object.defineProperty(AbortSignal, "any", originalAny);
+		else Reflect.deleteProperty(AbortSignal, "any");
 		globalThis.fetch = originalFetch;
 		unbind();
 		f.auth.dispose();

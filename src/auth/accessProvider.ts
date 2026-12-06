@@ -100,7 +100,7 @@ function retryAfter(response: Response): number {
 }
 
 export class AccessProvider {
-	constructor(private readonly http: typeof fetch = fetch) {}
+	constructor(private readonly http: typeof fetch = (input, init) => fetch(input, init)) {}
 
 	private async json(url: string, signal: AbortSignal, body?: string | URLSearchParams, revoking = false): Promise<Record<string, unknown>> {
 		const controller = new AbortController();
