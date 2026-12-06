@@ -7,14 +7,13 @@ import {
 	type SettingDefinition,
 	type SettingDefinitionItem,
 } from "obsidian";
-import { PairDeviceModal } from "./PairDeviceModal";
+import { PairDeviceModal, PairSeparateVaultModal } from "./PairDeviceModal";
 import { RecoveryKitModal } from "./RecoveryKitModal";
 import type { AccessState } from "../auth/accessAuth";
 import { httpsOrigin } from "../auth/accessProvider";
 import { YAOS_RELEASES_URL } from "../runtime/capabilityUpdateService";
 import {
 	attachmentSizeCapKB,
-	generateVaultId,
 	type ExternalEditPolicy,
 	type VaultSyncSettings,
 } from "./settingsStore";
@@ -198,8 +197,8 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				},
 				{
 					name: "Set up a separate vault",
-					desc: "Generate a QR code and links for a new, independent vault on this server. This vault stays unchanged.",
-					action: () => this.openPairing(true),
+					desc: "Pair a separate Obsidian vault with a room ID approved on the server.",
+					action: () => new PairSeparateVaultModal(this.app, this.host.settings.vaultId, (id) => this.openPairing(id)).open(),
 				},
 				{
 					name: "Back up connection details",
@@ -552,8 +551,7 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 		}
 	}
 
-	private openPairing(separateVault = false): void {
-		const vaultId = separateVault ? generateVaultId() : undefined;
+	private openPairing(vaultId?: string): void {
 		const deepLink = this.host.buildSetupDeepLink(vaultId);
 		const mobileUrl = this.host.buildMobileSetupUrl(vaultId);
 		if (!deepLink || !mobileUrl) {

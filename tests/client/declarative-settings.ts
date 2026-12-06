@@ -136,12 +136,13 @@ s.section("Separate vault setup preserves the current connection");
 	s.check(typeof create?.action === "function", "configured server exposes separate vault setup");
 	const actionEl = {} as HTMLElement;
 	await create?.action?.(actionEl, 0);
-	await create?.action?.(actionEl, 0);
-	s.check(!!deepLinkIds[0] && deepLinkIds[0] !== settings.vaultId, "setup uses a new vault ID");
-	s.check(deepLinkIds[0] !== deepLinkIds[1], "each setup generates an independent room");
-	s.check(mobileIds[0] === deepLinkIds[0] && mobileIds[1] === deepLinkIds[1], "QR and desktop links target the same new room");
+	s.check(deepLinkIds.length === 0, "opening setup waits for a room ID");
+	tab["openPairing"]("approved-separate-room");
+	s.check(deepLinkIds[0] === "approved-separate-room", "setup uses the supplied, preapproved vault ID");
+	s.check(mobileIds[0] === deepLinkIds[0], "QR and desktop links target the same new room");
 	await definitions.find((item) => item.name === "Pair another device")?.action?.(actionEl, 0);
-	s.check(deepLinkIds[2] === undefined && mobileIds[2] === undefined, "existing pairing still uses the current vault");
+	s.check(deepLinkIds.length === 2 && deepLinkIds[1] === undefined && mobileIds[1] === undefined,
+		"existing pairing still uses the current vault");
 	s.check(JSON.stringify(settings) === originalSettings, "generating links leaves settings unchanged");
 	s.check(updateReasons.length === 0, "generating links does not reconnect or persist settings");
 	settings.host = "";

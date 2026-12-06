@@ -1,4 +1,4 @@
-import { App, Modal, Notice } from "obsidian";
+import { App, Modal, Notice, Setting } from "obsidian";
 import * as QRCode from "qrcode";
 
 function createDetailsSection(containerEl: HTMLElement, title: string, open = false): HTMLDetailsElement {
@@ -9,6 +9,30 @@ function createDetailsSection(containerEl: HTMLElement, title: string, open = fa
 		cls: "yaos-settings-details-summary",
 	});
 	return detailsEl;
+}
+
+export class PairSeparateVaultModal extends Modal {
+	constructor(app: App, private readonly currentId: string, private readonly pair: (id: string) => void) {
+		super(app);
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.createEl("h3", { text: "Set up a separate vault" });
+		let roomId = "";
+		new Setting(contentEl)
+			.setName("Vault ID")
+			.setDesc("Enter a different vault ID listed in the server's YAOS_VAULT_IDS configuration.")
+			.addText((input) => input.onChange((value) => { roomId = value.trim(); }));
+		new Setting(contentEl).addButton((button) => button.setButtonText("Generate setup link").onClick(() => {
+			if (!roomId || roomId === this.currentId) {
+				new Notice("Enter a different, preapproved vault ID.");
+				return;
+			}
+			this.close();
+			this.pair(roomId);
+		}));
+	}
 }
 
 export class PairDeviceModal extends Modal {
@@ -31,14 +55,14 @@ export class PairDeviceModal extends Modal {
 		contentEl.createEl("h3", { text: this.newVaultId ? "Set up a separate vault" : "Pair another device" });
 		contentEl.createEl("p", {
 			text: this.newVaultId
-				? "Create or open the new local vault in Obsidian first, then scan this code or use a setup link below with that vault active. Install YAOS there if needed. This creates an independent sync room on the same server; it does not change this vault or copy its notes."
+				? "Open an unconfigured vault in Obsidian, then scan this code or open a setup link. Install YAOS Access in that vault first."
 				: "Scan this setup code on your phone to open the setup page. If the plugin is not installed yet, the page will guide you through the beta install flow first.",
 			cls: "yaos-modal-copy",
 		});
 		if (this.newVaultId) {
 			contentEl.createEl("p", { text: `New vault ID: ${this.newVaultId}` });
 			contentEl.createEl("p", {
-				text: "Keep this link to connect other devices to the same new vault. Opening this dialog again generates a different vault ID. Do not open the link in your current vault, as it would switch its sync room.",
+				text: "Use this same vault ID when pairing additional devices with this room.",
 			});
 		}
 		contentEl.createEl("p", {
