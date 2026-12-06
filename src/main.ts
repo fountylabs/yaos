@@ -411,7 +411,10 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		this.accessAuth = new AccessAuth({
 			secrets: obsidianSecretStore(this.app.secretStorage),
 			openBrowser: (url) => { window.open(url, "_blank", "noopener,noreferrer"); },
-			onGrantLost: () => this.onAccessGrantLost(),
+			onGrantLost: () => {
+				this.accessSettingsGeneration++;
+				this.onAccessGrantLost();
+			},
 			onSignInExpired: () => this.accessSettingsTab?.update(),
 		});
 		this.register(installAccessHttp(this.accessAuth, () => this.settings.token.trim()));
@@ -2228,8 +2231,8 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		this.settings = next;
 		const accessChanged = hostChanged || roomChanged || tokenChanged ||
 			next.accessIssuer !== previous.accessIssuer || next.accessClientId !== previous.accessClientId;
+		const generation = accessChanged ? ++this.accessSettingsGeneration : this.accessSettingsGeneration;
 		if (accessChanged) {
-			this.accessSettingsGeneration++;
 			if (tokenChanged) this.accessAuth?.invalidateRequests();
 			this.configureAccess();
 			this.onAccessGrantLost();
@@ -2238,6 +2241,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			this.accessSettingsTab?.update();
 		}
 		await this.saveSettings(reason);
+		if (accessChanged && this.accessSettingsTab) await this.restartForAccess(generation, "access-profile-change");
 	}
 
 	private configureAccess(): void {
@@ -2308,18 +2312,27 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				new Notice("Cloudflare Access sign-in cancelled.");
 				return;
 			}
-			const current = () => generation === this.accessSettingsGeneration &&
-				(auth.state === "signed_in" || auth.state === "refreshing");
-			if (!current()) return;
+			if (!this.isCurrentAccessGrant(generation)) return;
 			new Notice("Signed in to Cloudflare Access.");
-			await this.teardownSync();
-			if (current()) await this.initSync(true);
-			if (current()) void this.refreshServerCapabilities("access-sign-in");
+			await this.restartForAccess(generation, "access-sign-in");
 		} catch (error) {
 			this.showAccessError(error);
 		} finally {
 			this.accessSettingsTab?.update();
 		}
+	}
+
+	private isCurrentAccessGrant(generation: number): boolean {
+		const state = this.getAccessState();
+		return generation === this.accessSettingsGeneration && (state === "signed_in" || state === "refreshing");
+	}
+
+	private async restartForAccess(generation: number, reason: string): Promise<void> {
+		if (!this.isCurrentAccessGrant(generation)) return;
+		await this.teardownSync();
+		if (!this.isCurrentAccessGrant(generation)) return;
+		await this.initSync(true);
+		if (this.isCurrentAccessGrant(generation)) void this.refreshServerCapabilities(reason);
 	}
 
 	private applyRuntimeSettings(reason: string): void {
