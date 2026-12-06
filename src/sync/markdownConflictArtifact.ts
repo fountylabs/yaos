@@ -26,9 +26,25 @@ export function markdownConflictArtifactPath(
 	const slash = path.lastIndexOf("/");
 	const dir = path.slice(0, slash + 1);
 	const name = path.slice(slash + 1);
-	const base = name.replace(/\.md$/i, "").slice(0, 100);
-	const device = (deviceName.replace(/[\\/:*?"<>|\r\n]/g, "-").trim() || "unknown-device").slice(0, 50);
+	const base = name.replace(/\.md$/i, "").normalize("NFC");
+	const safeDevice = deviceName.replace(/[\\/:*?"<>|\r\n]/g, "-").trim().normalize("NFC");
+	const device = truncateUtf8(safeDevice || "unknown-device", 50);
 	const stamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z").replace(/:/g, "-");
 	const sourcePart = source ? ` - ${source}` : "";
-	return `${dir}${base} (YAOS conflict${sourcePart} from ${device} ${stamp}).md`;
+	const suffix = ` (YAOS conflict${sourcePart} from ${device} ${stamp})`;
+	// Leave room for the numeric collision suffix and the extension.
+	const maxBaseBytes = 255 - new TextEncoder().encode(suffix).byteLength - " 100.md".length;
+	return `${dir}${truncateUtf8(base, maxBaseBytes)}${suffix}.md`;
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+	const encoder = new TextEncoder();
+	let bytes = 0;
+	let result = "";
+	for (const character of value) {
+		bytes += encoder.encode(character).byteLength;
+		if (bytes > maxBytes) break;
+		result += character;
+	}
+	return result;
 }
