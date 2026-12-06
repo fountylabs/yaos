@@ -44,6 +44,7 @@ type WorkerRoute =
 	| { kind: "home" }
 	| { kind: "mobile-setup" }
 	| { kind: "capabilities" }
+	| { kind: "access-session" }
 	| { kind: "claim" }
 	| { kind: "update-metadata" }
 	| { kind: "sync-socket"; vaultId: string }
@@ -185,6 +186,10 @@ function classifyWorkerRoute(req: Request, url: URL): WorkerRoute {
 		return { kind: "capabilities" };
 	}
 
+	if (req.method === "GET" && url.pathname === "/api/auth/session") {
+		return { kind: "access-session" };
+	}
+
 	if (req.method === "POST" && url.pathname === "/claim") {
 		return { kind: "claim" };
 	}
@@ -245,6 +250,7 @@ function routeBucket(route: WorkerRoute): string {
 		case "home": return "home";
 		case "mobile-setup": return "mobile_setup";
 		case "capabilities": return "api_capabilities";
+		case "access-session": return "api_auth_session";
 		case "claim": return "claim";
 		case "update-metadata": return "api_update_metadata";
 		case "sync-socket": return "vault_sync";
@@ -340,9 +346,7 @@ async function handleCapabilities(req: Request, env: Env, authState: AuthStateCa
 	const includePrivateUpdateMetadata = authState.claimed
 		&& await isAuthorized(authState, getYaosToken(req, env));
 	if (env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE && !includePrivateUpdateMetadata) {
-		return authState.claimed
-			? json({ error: "yaos_token_rejected" }, 403)
-			: json({ error: "unclaimed" }, 503);
+		return rejectAccessWithoutYaos(authState);
 	}
 
 	// Prefer the config already carried in the AuthState (populated by
@@ -360,6 +364,12 @@ async function handleCapabilities(req: Request, env: Env, authState: AuthStateCa
 	}
 
 	return json(getCapabilities(authState, env, config, { includePrivateUpdateMetadata }));
+}
+
+function rejectAccessWithoutYaos(authState: AuthState): Response {
+	return authState.claimed
+		? json({ error: "yaos_token_rejected" }, 403)
+		: json({ error: "unclaimed" }, 503);
 }
 
 // ── Worker ────────────────────────────────────────────────────────────────────
@@ -419,6 +429,7 @@ const worker = {
 			return cors(json({ error: "update_required" }, 409));
 		}
 		if (route.kind === "cors-preflight") return cors(new Response(null, { status: 204 }));
+		if (route.kind === "access-session" && legacy) return cors(json({ error: "not found" }, 404));
 
 		try {
 			const authState = await getAuthStateCached(env);
@@ -448,6 +459,14 @@ const worker = {
 				);
 			} else if (route.kind === "capabilities") {
 				response = cors(await handleCapabilities(req, env, authState));
+			} else if (route.kind === "access-session") {
+				if (!access) return cors(json({ error: "access_required" }, 401));
+				const authorized = authState.claimed && await isAuthorized(authState, getYaosToken(req, env));
+				response = cors(authorized ? json({
+					subject: access.subject,
+					owner: access.owner,
+					actions: ["sign_out"],
+				}) : rejectAccessWithoutYaos(authState));
 			} else if (route.kind === "claim") {
 				response = cors(await handleClaimRoute(req, env, authState));
 			} else if (route.kind === "update-metadata") {

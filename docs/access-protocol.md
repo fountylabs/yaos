@@ -1,6 +1,6 @@
 # YAOS Access HTTP exchange v1
 
-After local IndexedDB recovery, fetch `GET /api/capabilities`. Require `authMode: "access-plus-yaos"`, the local document schema, and `httpSync.protocolVersion: 1`. Use the smaller of the client and advertised upload and wait bounds. Use the authenticated `GET /api/auth/session` endpoint for the identity summary.
+After local IndexedDB recovery, fetch `GET /api/capabilities`. Require `authMode: "access-plus-yaos"`, the local document schema, and `httpSync.protocolVersion: 1`. Use the smaller of the client and advertised upload and wait bounds. The authenticated `GET /api/auth/session` endpoint returns the verified Access subject, owner status and supported local sign-out action. It requires both credentials and returns no tokens.
 
 Send `POST /vault/:vaultId/sync/exchange` with `Content-Type` and `Accept` set to `application/vnd.yaos.access-sync.v1`. Sync requests carry the opaque Access bearer in `Authorization` and the application credential in `X-YAOS-Token`. Treat server responses as private and non-cacheable.
 

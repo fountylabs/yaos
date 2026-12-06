@@ -73,6 +73,7 @@ s.test("invalid routes, unconfigured mode and alternate hosts do not read bindin
 		await expectError(new Request(origin + path, { method: "POST" }), env, 404, "not_found");
 	}
 	await expectError(new Request(origin + exchangePath), env, 404, "not_found");
+	await expectError(new Request(origin + "/api/auth/session", { method: "POST" }), env, 404, "not_found");
 	for (const alternate of ["https://dev.workers.dev", "https://preview.workers.dev", "http://sync.example.test"]) {
 		await expectError(new Request(alternate + exchangePath, { method: "POST" }), env, 403, "permission_denied");
 	}
@@ -106,6 +107,19 @@ s.test("valid Access without the YAOS header rejects before vault or bucket, wit
 	await expectError(new Request(origin + "/api/capabilities", { headers }), env, 403, "yaos_token_rejected");
 	assert.equal(config.calls, 1);
 	invalidateStoredServerConfigCache();
+	untouched();
+});
+
+s.test("session summary requires both credentials and reflects no credential values", async () => {
+	const { env, untouched } = fixtures({ SYNC_TOKEN: shared });
+	const url = origin + "/api/auth/session";
+	await expectError(new Request(url), env, 401, "access_required");
+	const headers = { "Cf-Access-Jwt-Assertion": assertion(), Authorization: "Bearer opaque" };
+	await expectError(new Request(url, { headers }), env, 403, "yaos_token_rejected");
+	const response = await worker.fetch(new Request(url, { headers: { ...headers, "X-YAOS-Token": shared } }), env);
+	assert.equal(response.status, 200);
+	assert.equal(response.headers.get("Cache-Control"), "no-store");
+	assert.deepEqual(await response.json(), { subject: "verified-subject", owner: true, actions: ["sign_out"] });
 	untouched();
 });
 
