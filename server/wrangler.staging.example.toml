@@ -1,6 +1,7 @@
 name = "yaos-access-staging"
 main = "src/index.ts"
 compatibility_date = "2026-03-02"
+compatibility_flags = ["enable_request_signal"]
 workers_dev = false
 preview_urls = false
 routes = [{ pattern = "staging-sync.example.com", custom_domain = true }]

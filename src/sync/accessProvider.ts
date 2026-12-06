@@ -232,9 +232,10 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 		if (remaining <= 0) {
 			this.run("pull", async (generation, signal) => {
 				const request = this.makeRequest(document.hidden ? 0 : this.maxWait);
+				const requestedRevision = this.committedRevision;
 				const reply = await this.exchange(request, signal);
 				this.requireCurrent(generation, signal);
-				this.accept(request, reply, false);
+				this.accept(request, reply, false, requestedRevision);
 				this.nextPull = Date.now() + (document.hidden ? HIDDEN_POLL_MS : 0);
 			});
 		} else {
@@ -358,7 +359,7 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 		return decodeExchangeResponse(await readFrame(response));
 	}
 
-	private accept(request: ExchangeRequest, reply: ExchangeResponse, bootstrap: boolean): void {
+	private accept(request: ExchangeRequest, reply: ExchangeResponse, bootstrap: boolean, requestedRevision?: number): void {
 		if (reply.requestId !== request.requestId) throw new AccessSyncError("invalid_response");
 		if (reply.documentSchemaVersion !== SCHEMA_VERSION) throw new AccessSyncError("update_required");
 		if (this.roomIdentity && reply.roomIdentity !== this.roomIdentity) {
@@ -366,9 +367,12 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 		}
 		if (!bootstrap && this.epoch !== reply.serverEpoch) throw new AccessSyncError("resync_required");
 		if (reply.outcome === "no_change") {
-			if (bootstrap || request.upload || !request.cursor || reply.cursor !== request.cursor) {
+			if (bootstrap || request.upload || !request.cursor || reply.committedRevision !== requestedRevision) {
 				throw new AccessSyncError("invalid_response");
 			}
+			// A presence change advances the opaque cursor without a document change.
+			// Keep any cursor already adopted from a concurrent push.
+			if (this.cursor === request.cursor) this.cursor = reply.cursor;
 		} else {
 			this.acceptDelta(request, reply);
 		}

@@ -76,6 +76,50 @@ s.test("bootstrap frame matches the published byte vector and rejects trailing d
 	s.check(rejected, "trailing sections fail length validation");
 });
 
+s.test("signed-out startup stays local and a presence-only reply advances the read cursor", async () => {
+	const doc = new Y.Doc();
+	const remote = new Y.Doc();
+	let signedIn = false;
+	let requests = 0;
+	let newestCursor: string | null = null;
+	const provider = new AccessSyncProvider(doc, {
+		exchangePath: "/vault/v/sync/exchange", slots: new Set(), mobile: false,
+		showPresence: () => true, hasSession: () => signedIn,
+		readRoomIdentity: () => "room-identity", writeRoomIdentity: () => undefined,
+		onError: (code) => { throw new Error(code); }, onReceipt: () => undefined,
+		request: async (path, init) => {
+			requests++;
+			if (path === "/api/capabilities") return capabilities();
+			const req = requestFrame(init);
+			if (!req.waitMs) return delta(remote, req, 1);
+			if (req.cursor === "epoch-A:1") {
+				return new Response(encodeExchangeResponse({
+					protocolVersion: 1, documentSchemaVersion: SCHEMA_VERSION, requestId: req.requestId,
+					roomIdentity: "room-identity", serverEpoch: "epoch-A", cursor: "epoch-A:1:1",
+					committedRevision: 1, outcome: "no_change",
+				}), { headers: { "Content-Type": ACCESS_SYNC_MEDIA_TYPE } });
+			}
+			newestCursor = req.cursor;
+			return hold(init.signal);
+		},
+	}, null);
+	try {
+		provider.startAfterLocalInitialization();
+		doc.getText("note").insert(0, "local edit");
+		await delay(20);
+		s.check(requests === 0 && !provider.synced, "signed-out local edit makes no requests");
+		signedIn = true;
+		await provider.connect();
+		await until(() => newestCursor === "epoch-A:1:1");
+		s.check(provider.synced && remote.getText("note").toString() === "local edit",
+			"sign-in uploads local edits and an unchanged document can advance its presence cursor");
+	} finally {
+		provider.destroy();
+		doc.destroy();
+		remote.destroy();
+	}
+});
+
 s.test("an open read does not block uploads; older receipts preserve newer local edits", async () => {
 	const doc = new Y.Doc();
 	const remote = new Y.Doc();

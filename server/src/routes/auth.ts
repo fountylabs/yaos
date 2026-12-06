@@ -274,7 +274,7 @@ export function getCapabilities(
 		maxBlobUploadBytes: MAX_BLOB_UPLOAD_BYTES,
 		socketTicketAuth: !accessMode,
 		serverVersion: SERVER_VERSION,
-		minPluginVersion: SERVER_MIN_PLUGIN_VERSION,
+		minPluginVersion: accessMode ? SERVER_MIN_PLUGIN_VERSION : null,
 		recommendedPluginVersion: SERVER_RECOMMENDED_PLUGIN_VERSION,
 		schemaVersion: SERVER_SCHEMA_VERSION,
 		updateProvider: options.includePrivateUpdateMetadata ? (config?.updateProvider ?? null) : null,
