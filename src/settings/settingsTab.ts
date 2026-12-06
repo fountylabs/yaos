@@ -11,6 +11,7 @@ import { PairDeviceModal } from "./PairDeviceModal";
 import { RecoveryKitModal } from "./RecoveryKitModal";
 import type { AccessState } from "../auth/accessAuth";
 import { httpsOrigin } from "../auth/accessProvider";
+import { YAOS_RELEASES_URL } from "../runtime/capabilityUpdateService";
 import {
 	attachmentSizeCapKB,
 	generateVaultId,
@@ -34,8 +35,6 @@ type DeclarativeSettingKey =
 	| "accessIssuer"
 	| "accessClientId"
 	| "vaultId"
-	| "updateRepoUrl"
-	| "updateRepoBranch"
 	| "externalEditPolicy"
 	| "frontmatterGuardEnabled"
 	| "debug";
@@ -47,9 +46,6 @@ interface SettingsUpdateState {
 	pluginVersion: string;
 	latestPluginVersion: string | null;
 	pluginUpdateRecommended: boolean;
-	updateRepoUrl: string | null;
-	updateActionUrl: string | null;
-	updateBootstrapUrl: string | null;
 	legacyServerDetected: boolean;
 	pluginCompatibilityWarning: string | null;
 }
@@ -223,7 +219,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				{ name: "Latest server", desc: updateState.latestServerVersion ?? "Unknown" },
 				{ name: "Plugin version", desc: updateState.pluginVersion },
 				{ name: "Latest plugin", desc: updateState.latestPluginVersion ?? "Unknown" },
-				{ name: "Update path", desc: updateState.updateRepoUrl ?? "Not configured" },
 				{ name: "Update status", desc: updateSummary },
 				{
 					name: "Compatibility warning",
@@ -241,16 +236,9 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 					action: () => { void this.refreshUpdateInformation(); },
 				},
 				{
-					name: "Open update action",
-					desc: "Open the deployment repository's update workflow.",
-					visible: () => this.host.getUpdateState().updateActionUrl !== null,
-					action: () => this.openCurrentUpdateAction(),
-				},
-				{
-					name: "Initialize updater",
-					desc: "Create the deployment repository's update workflow.",
-					visible: () => this.host.getUpdateState().updateBootstrapUrl !== null,
-					action: () => this.openCurrentUpdaterBootstrap(),
+					name: "Open YAOS releases",
+					desc: "Find release artifacts and manual upgrade instructions.",
+					action: () => this.openUrl(YAOS_RELEASES_URL),
 				},
 			];
 			definitions.push({ type: "group", heading: "Updates", items: updateItems });
@@ -400,22 +388,12 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			{
 				type: "page",
 				name: "Advanced",
-				desc: "Vault identity, deployment metadata, external edits, safety, and diagnostics.",
+				desc: "Vault identity, external edits, safety, and diagnostics.",
 				items: [
 					{
 						name: "Vault ID",
 						desc: "Devices syncing the same vault must use exactly the same vault ID.",
 						control: { type: "text", key: "vaultId", placeholder: "Generated automatically" },
-					},
-					{
-						name: "Deployment repository URL",
-						desc: "Optional. The provider is inferred from this URL.",
-						control: { type: "text", key: "updateRepoUrl", placeholder: "Paste the GitHub or GitLab repository URL" },
-					},
-					{
-						name: "Deployment default branch",
-						desc: "Used for GitLab pipeline links and provider-native update helpers.",
-						control: { type: "text", key: "updateRepoBranch", placeholder: "main" },
 					},
 					{
 						name: "Edits from other apps",
@@ -458,8 +436,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			case "accessIssuer": return this.host.settings.accessIssuer;
 			case "accessClientId": return this.host.settings.accessClientId;
 			case "vaultId": return this.host.settings.vaultId;
-			case "updateRepoUrl": return this.host.settings.updateRepoUrl;
-			case "updateRepoBranch": return this.host.settings.updateRepoBranch;
 			case "externalEditPolicy": return this.host.settings.externalEditPolicy;
 			case "frontmatterGuardEnabled": return this.host.settings.frontmatterGuardEnabled;
 			case "debug": return this.host.settings.debug;
@@ -542,14 +518,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				await this.host.updateSettings((settings) => { settings.vaultId = expectStringValue(key, value).trim(); }, "settings:vault-id");
 				this.update();
 				return;
-			case "updateRepoUrl":
-				await this.host.updateSettings((settings) => { settings.updateRepoUrl = expectStringValue(key, value).trim(); }, "settings:update-repo-url");
-				return;
-			case "updateRepoBranch":
-				await this.host.updateSettings((settings) => {
-					settings.updateRepoBranch = expectStringValue(key, value).trim() || "main";
-				}, "settings:update-repo-branch");
-				return;
 			case "externalEditPolicy": {
 				const nextValue = expectStringValue(key, value);
 				if (!isExternalEditPolicy(nextValue)) throw new RangeError(`Unsupported external edit policy: ${nextValue}`);
@@ -614,16 +582,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 		await this.host.refreshServerCapabilities("settings-attachment-refresh");
 		await this.host.refreshAttachmentSyncRuntime("capability-refresh");
 		this.update();
-	}
-
-	private openCurrentUpdateAction(): void {
-		const url = this.host.getUpdateState().updateActionUrl;
-		if (url) this.openUrl(url);
-	}
-
-	private openCurrentUpdaterBootstrap(): void {
-		const url = this.host.getUpdateState().updateBootstrapUrl;
-		if (url) this.openUrl(url);
 	}
 
 	private openUrl(url: string): void {

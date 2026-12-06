@@ -1,3 +1,4 @@
+import { withinRoomBudget } from "@shared/documentLimits";
 import { ObservableV2 } from "lib0/observable";
 import { applyAwarenessUpdate, Awareness, encodeAwarenessUpdate, removeAwarenessStates } from "y-protocols/awareness";
 import * as Y from "yjs";
@@ -417,7 +418,16 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 			throw new AccessSyncError("invalid_response");
 		}
 		Y.decodeStateVector(reply.serverStateVector);
-		Y.decodeUpdate(reply.update);
+		const candidate = new Y.Doc();
+		try {
+			Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
+			Y.applyUpdate(candidate, reply.update);
+			if (!withinRoomBudget(candidate)) {
+				throw new AccessSyncError("payload_too_large");
+			}
+		} finally {
+			candidate.destroy();
+		}
 		if (this.roomIdentity === null) {
 			try { this.options.writeRoomIdentity(reply.roomIdentity); }
 			catch { throw new AccessSyncError("local_room_identity_unavailable"); }

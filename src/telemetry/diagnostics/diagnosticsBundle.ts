@@ -23,14 +23,10 @@ import {
 	buildFrontmatterQuarantineDebugLines,
 	type FrontmatterQuarantineEntry,
 } from "../../sync/frontmatterQuarantine";
-import {
-	createPassthroughRedactor,
-	createPathRedactor,
-	generateBundleSalt,
-	type Sha256Hex,
-} from "./pathRedactor";
+import type { Sha256Hex } from "./pathRedactor";
+import { FLIGHT_KIND } from "../../observability/flightTaxonomy";
 
-export const TRACE_HEADER_FORMAT_VERSION = 1;
+export const TRACE_HEADER_FORMAT_VERSION = 2;
 
 const HEADER_README =
 	"First line of a YAOS debug trace. Every following line is one JSON event, " +
@@ -65,7 +61,7 @@ function describeServerReceiptStartupValidation(state: string | null): string {
 		case "not_started":
 			return "not started";
 		default:
-			return state ?? "unknown";
+			return "unknown";
 	}
 }
 
@@ -218,14 +214,6 @@ export async function buildTraceHeader(
 		}
 	}
 
-	// The redactor is the backstop for free-form text (log lines, server trace
-	// payloads) where a path can appear inside a message string. The structured
-	// path lists above are already pseudonymised through the recorder's own
-	// pathId namespace so that they join against the event lines below.
-	const redactor = redacted && state
-		? await createPathRedactor(options.salt ?? generateBundleSalt(), state.sha256Hex, { knownPaths })
-		: createPassthroughRedactor();
-
 	const rawHeader: Record<string, unknown> = {
 		recordType: "trace-header",
 		traceHeaderFormatVersion: TRACE_HEADER_FORMAT_VERSION,
@@ -317,23 +305,51 @@ export async function buildTraceHeader(
 			: [],
 	};
 
-	const header = redactContentFingerprints(
-		redactor.redactDeep(rawHeader),
-		redacted,
-	) as Record<string, unknown>;
-
-	// Post-redaction leak check (INV-SEC-02): abort if any known vault path
-	// survived into the serialised redacted header.
-	let leakDetected = false;
-	if (redacted && redactor.active) {
-		const serialized = JSON.stringify(header);
-		for (const path of knownPaths) {
-			if (serialized.includes(path)) {
-				leakDetected = true;
-				break;
-			}
-		}
-	}
+	const header: Record<string, unknown> = redacted ? {
+		recordType: "trace-header",
+		traceHeaderFormatVersion: TRACE_HEADER_FORMAT_VERSION,
+		redacted: true,
+		readme: "Events are ordered by seq. Path aliases are local to this export.",
+		versions: {
+			pluginVersion: safeVersion(trace.pluginVersion),
+			serverVersion: safeVersion(state?.serverVersion),
+			documentSchemaVersionSupportedByClient: state?.syncState.documentSchemaVersionSupportedByClient ?? null,
+			documentSchemaVersionStoredInDocument: state?.syncState.documentSchemaVersionStoredInDocument ?? null,
+			flightEventSchemaVersion: trace.flightEventSchemaVersion,
+			flightEventTaxonomyVersion: trace.flightEventTaxonomyVersion,
+		},
+		platform: state ? {
+			operatingSystem: ["win32", "windows", "darwin", "macos", "linux", "android", "ios"].includes(state.platform.operatingSystem)
+				? state.platform.operatingSystem : null,
+			isMobile: state.platform.isMobile,
+		} : null,
+		traceContents: {
+			eventCount: trace.eventCount,
+			segmentCount: trace.segmentCount,
+			segmentsRotated: trace.segmentsRotated,
+			droppedEventCount: trace.droppedEventCount,
+		},
+		settingsSnapshot: state ? {
+			serverHost: "(redacted)", vaultId: "(redacted)", deviceName: "(redacted)",
+			tokenConfigured: !!state.settings.token,
+			debugModeEnabled: state.settings.debug,
+			attachmentSyncEnabled: state.settings.enableAttachmentSync,
+			externalEditPolicy: state.settings.externalEditPolicy === "always" ? "always" : null,
+		} : null,
+		syncStateAvailable: state !== null,
+		pathDirectory: null,
+		syncState: state ? {
+			serverReceiptStartupValidationExplanation: describeServerReceiptStartupValidation(state.syncState.serverReceiptStartupValidation),
+		} : null,
+		vaultVersusCrdtComparison: state ? {
+			filesMissingOnDiskCount: filesMissingOnDisk.length,
+			filesMissingInCrdtCount: filesMissingInCrdt.length,
+			contentHashMismatchCount: contentHashMismatches.length,
+			comparedFileCount: allPaths.size,
+		} : null,
+	} : rawHeader;
+	const serialized = redacted ? JSON.stringify(header) : "";
+	const leakDetected = redacted && knownPaths.some((path) => path.length > 0 && serialized.includes(JSON.stringify(path)));
 
 	return {
 		header,
@@ -344,38 +360,32 @@ export async function buildTraceHeader(
 	};
 }
 
-const CONTENT_FINGERPRINT_KEYS = new Set([
-	"hash",
-	"diskHash",
-	"crdtHash",
-	"diskContentHash",
-	"crdtContentHash",
-	"diskHashBefore",
-	"diskHashAfter",
-	"expectedHash",
-	"localHash",
-	"remoteHash",
-]);
+const PUBLIC_EVENT_KINDS = new Set<string>(Object.values(FLIGHT_KIND));
 
-function redactContentFingerprints(value: unknown, redacted: boolean): unknown {
-	if (!redacted || value === null) return value;
-	if (Array.isArray(value)) {
-		return value.map((item) => redactContentFingerprints(item, redacted));
-	}
-	if (typeof value === "object") {
-		const out: Record<string, unknown> = {};
-		for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-			if (
-				CONTENT_FINGERPRINT_KEYS.has(key) &&
-				typeof nested === "string" &&
-				/^[0-9a-f]{64}$/i.test(nested)
-			) {
-				out[key] = `${nested.slice(0, 12)}…`;
-			} else {
-				out[key] = redactContentFingerprints(nested, redacted);
-			}
+function safeVersion(value: unknown): string | null {
+	return typeof value === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(value) ? value : null;
+}
+
+export function buildShareableTraceEvents(content: string): string[] {
+	const paths = new Map<string, number>();
+	const lines: string[] = [];
+	for (const line of content.split("\n")) {
+		let record: Record<string, unknown> | null;
+		try { record = JSON.parse(line) as typeof record; }
+		catch { continue; }
+		if (typeof record?.kind !== "string" || !PUBLIC_EVENT_KINDS.has(record.kind)
+			|| !Number.isSafeInteger(record.seq) || typeof record.ts !== "number" || !Number.isFinite(record.ts)) continue;
+		let pathId: string | undefined;
+		if (typeof record.pathId === "string" && /^p:[a-f0-9]{32}$/.test(record.pathId)) {
+			const index = paths.get(record.pathId) ?? paths.size + 1;
+			paths.set(record.pathId, index);
+			pathId = `p:${index}`;
 		}
-		return out;
+		lines.push(JSON.stringify({
+			kind: record.kind, seq: record.seq, ts: record.ts, pathId,
+			eventSchemaVersion: Number.isSafeInteger(record.eventSchemaVersion) ? record.eventSchemaVersion : undefined,
+			taxonomyVersion: Number.isSafeInteger(record.taxonomyVersion) ? record.taxonomyVersion : undefined,
+		}));
 	}
-	return value;
+	return lines;
 }

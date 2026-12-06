@@ -57,9 +57,6 @@ function createFixture(): {
 			pluginVersion: "2.0.0",
 			latestPluginVersion: "2.0.0",
 			pluginUpdateRecommended: false,
-			updateRepoUrl: null,
-			updateActionUrl: null,
-			updateBootstrapUrl: null,
 			legacyServerDetected: false,
 			pluginCompatibilityWarning: null,
 		}),
@@ -108,8 +105,6 @@ s.section("Declarative settings inventory");
 		"host",
 		"token",
 		"vaultId",
-		"updateRepoUrl",
-		"updateRepoBranch",
 		"externalEditPolicy",
 		"frontmatterGuardEnabled",
 		"debug",
@@ -168,8 +163,6 @@ s.section("Control persistence and side effects");
 		"attachment toggle refreshes the runtime",
 	);
 
-	await tab.setControlValue("updateRepoBranch", "   ");
-	s.check(settings.updateRepoBranch === "main", "blank deployment branch normalizes to main");
 	s.check(updateReasons.includes("settings:device-name"), "device mutation keeps its reason");
 }
 

@@ -12,6 +12,7 @@ YAOS_PUBLIC_ORIGIN = "https://staging-sync.example.com"
 YAOS_ACCESS_TEAM_DOMAIN = "https://team.cloudflareaccess.com"
 YAOS_ACCESS_AUD = "REPLACE_WITH_STAGING_ACCESS_APP_AUD"
 YAOS_ACCESS_OWNER_EMAILS = "owner@example.com"
+YAOS_VAULT_IDS = "replace-with-existing-staging-vault-id"
 # YAOS_CORS_ORIGINS = "<exact observed Obsidian origins, comma-separated>"
 
 [[durable_objects.bindings]]

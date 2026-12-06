@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import YSyncProvider from "y-partyserver/provider";
 import WebSocket from "ws";
+import { fetchLiveTicket } from "./liveTicket";
 import { SCHEMA_VERSION } from "../../src/sync/schema.ts";
 import { describeFatalFrame, onFatalFrame } from "./fatalFrame.ts";
 
@@ -172,7 +173,7 @@ async function withProvider(
 	const provider = new YSyncProvider(HOST, ROOM_ID, ydoc, {
 		prefix: `/vault/sync/${encodeURIComponent(ROOM_ID)}`,
 		params: {
-			token: TOKEN,
+			ticket: await fetchLiveTicket(HOST, TOKEN, ROOM_ID),
 			schemaVersion: String(SCHEMA_VERSION),
 		},
 		WebSocketPolyfill: globalThis.WebSocket ?? WebSocket,

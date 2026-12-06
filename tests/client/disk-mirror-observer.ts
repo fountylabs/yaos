@@ -63,7 +63,7 @@ const s = suite("disk-mirror-observer");
 const FILE_PATH = "notes/test.md";
 const FILE_ID = "file-001";
 
-function makeHarness() {
+function makeHarness(isPathSyncable: (path: string) => boolean = () => true) {
 	const doc = new Y.Doc();
 	const meta = doc.getMap<{ path: string; deleted?: boolean }>("meta");
 	const ytext = doc.getText("content");
@@ -116,7 +116,8 @@ function makeHarness() {
 		workspace: { getActiveViewOfType: () => null },
 	});
 
-	const mirror = new DiskMirror(fakeApp, fakeVaultSync, fakeEditorBindings, false);
+	const mirror = new DiskMirror(fakeApp, fakeVaultSync, fakeEditorBindings, false,
+		undefined, undefined, undefined, undefined, [], undefined, isPathSyncable);
 
 	return { doc, ytext, fakeProvider, meta, mirror };
 }
@@ -256,6 +257,19 @@ s.section("Test 5: mixed cycle — recovery then provider — only provider trig
 	s.check(debounceTimerCount(mirror) === 1, "after provider update: debounce timer set");
 
 	clearTimers(mirror);
+	doc.destroy();
+}
+s.section("Excluded Markdown stays outside the remote disk pipeline");
+{
+	const { doc, ytext, fakeProvider, mirror } = makeHarness((path) => path !== FILE_PATH);
+	mirror.startMapObservers();
+	doc.transact(() => ytext.insert(0, "remote text"), fakeProvider);
+	s.check(debounceTimerCount(mirror) === 0, "remote note update schedules no write");
+	await mirror.flushWrite(FILE_PATH);
+	await mirror["handleRemoteRename"](FILE_PATH, "notes/allowed.md");
+	await mirror["handleRemoteRename"]("notes/allowed.md", FILE_PATH);
+	await mirror["handleRemoteDelete"](FILE_PATH);
+	s.check(writeQueueSize(mirror) === 0, "reconciliation, rename and delete skip before touching the vault");
 	doc.destroy();
 }
 await s.done();

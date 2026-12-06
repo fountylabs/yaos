@@ -10,7 +10,9 @@
  */
 
 import * as Y from "yjs";
-import { gunzipSync } from "fflate";
+import { Gunzip } from "fflate";
+import { readBoundedBody } from "@shared/boundedBody";
+import { MAX_SNAPSHOT_COMPRESSED_BYTES, MAX_SNAPSHOT_DOCUMENT_BYTES } from "@shared/documentLimits";
 import type { VaultSyncSettings } from "../settings";
 import type { BlobRef } from "../types";
 import { appendTracePath, type TraceHttpContext } from "../observability/traceContext";
@@ -367,18 +369,39 @@ export async function downloadSnapshot(
 	);
 	const bytes = await scopedHttp(settings.host, path, settings.token.trim(), {}, async (response) => {
 		if (!response.ok) throw new Error(`Snapshot download failed (${response.status})`);
-		return await response.arrayBuffer();
+		return await readBoundedBody(response, MAX_SNAPSHOT_COMPRESSED_BYTES);
 	}, 10 * 60_000);
 	const compressed = new Uint8Array(bytes);
 
-	// Decompress
-	const rawUpdate = gunzipSync(compressed);
+	// Feed bounded compressed chunks to cap allocations before the output check.
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	const inflater = new Gunzip((chunk) => {
+		size += chunk.byteLength;
+		if (size > MAX_SNAPSHOT_DOCUMENT_BYTES) throw new Error("Snapshot exceeds the document size limit");
+		chunks.push(chunk);
+	});
+	const chunkSize = 16 * 1024;
+	for (let offset = 0; offset < compressed.byteLength; offset += chunkSize) {
+		const end = Math.min(offset + chunkSize, compressed.byteLength);
+		inflater.push(compressed.subarray(offset, end), end === compressed.byteLength);
+	}
+	const rawUpdate = new Uint8Array(size);
+	let offset = 0;
+	for (const chunk of chunks) {
+		rawUpdate.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
 
 	// Apply to a fresh Y.Doc
 	const snapshotDoc = new Y.Doc();
-	Y.applyUpdate(snapshotDoc, rawUpdate);
-
-	return snapshotDoc;
+	try {
+		Y.applyUpdate(snapshotDoc, rawUpdate);
+		return snapshotDoc;
+	} catch (error) {
+		snapshotDoc.destroy();
+		throw error;
+	}
 }
 
 // -------------------------------------------------------------------

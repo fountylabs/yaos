@@ -253,7 +253,7 @@ s.section("Attachment orchestrator queue lifecycle");
 {
 	const queued: BlobQueueSnapshot = {
 		uploads: [],
-		downloads: [{ path: "pending.bin", hash: "pending-hash", sizeBytes: 1 }],
+		downloads: [{ path: "pending.bin", hash: "a".repeat(64), sizeBytes: 1 }],
 	};
 	const fixture = makeFixture(null);
 	fixture.orchestrator.hydrateSavedQueue(queued);

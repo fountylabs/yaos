@@ -13,6 +13,7 @@ YAOS_AUTH_MODE = "access-plus-yaos"
 # YAOS_ACCESS_TEAM_DOMAIN = "https://team.cloudflareaccess.com"
 # YAOS_ACCESS_AUD = "<Access application audience>"
 # YAOS_ACCESS_OWNER_EMAILS = "owner@example.com"
+# YAOS_VAULT_IDS = "<existing room identifiers, comma-separated>"
 # YAOS_CORS_ORIGINS = "<exact observed Obsidian origins, comma-separated>"
 
 [[durable_objects.bindings]]

@@ -40,3 +40,13 @@ export function isUpdateBearingSyncMessage(message: unknown): boolean {
 		return false;
 	}
 }
+
+/** Read the update payload of a frame already classified as update-bearing. */
+export function readSyncUpdate(message: unknown): Uint8Array {
+	const bytes = asUint8Array(message);
+	if (!bytes) throw new Error("Binary sync frame required");
+	const decoder = decoding.createDecoder(bytes);
+	decoding.readVarUint(decoder);
+	decoding.readVarUint(decoder);
+	return decoding.readVarUint8Array(decoder);
+}

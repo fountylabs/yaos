@@ -4,6 +4,7 @@ import { ACCESS_SYNC_MEDIA_TYPE, MAX_EXCHANGE_BYTES } from "../shared/accessExch
 import type { Env } from "./types";
 
 export const INTERNAL_EXCHANGE_PATH = "/__yaos/access-exchange";
+export const INTERNAL_EXCHANGE_LENGTH = "X-YAOS-Internal-Content-Length";
 
 export async function forwardExchange(
 	request: Request,
@@ -35,5 +36,6 @@ export async function forwardExchange(
 		duplex: "half",
 	};
 	const internal = new Request(`https://internal${INTERNAL_EXCHANGE_PATH}`, init);
+	if (rawLength !== null) internal.headers.set(INTERNAL_EXCHANGE_LENGTH, rawLength);
 	return await stub.fetch(internal);
 }

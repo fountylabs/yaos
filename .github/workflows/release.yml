@@ -41,13 +41,14 @@ jobs:
             exit 1
           fi
 
-      - name: Attest plugin release assets
+      - name: Attest release assets
         uses: actions/attest@v4
         with:
           subject-path: |
             main.js
             manifest.json
             styles.css
+            dist/release-assets/yaos-server.zip
 
       - name: Create or update release
         env:

@@ -415,7 +415,6 @@ export class VaultSync {
 		};
 		const localQaLegacy = __YAOS_QA_HARNESS_ENABLED__ && options?.localQaLegacyTransport === true;
 		if (localQaLegacy) this._getSocketTicket = options?.getSocketTicket ?? null;
-		const longLivedToken = settings.token;
 		const syncPrefix = `/vault/sync/${encodeURIComponent(roomId)}`;
 		const roomStorageKey = (): string => {
 			if (!this._roomIdentityStorageKey) throw new Error("missing room scope");
@@ -433,9 +432,6 @@ export class VaultSync {
 					p.trace = options.traceContext.traceId;
 					p.boot = options.traceContext.bootId;
 				}
-				// Prefer a short-lived ticket when available; fall back to the
-				// long-lived token for servers that do not yet support tickets.
-				//
 				// NOTE: this callback is invoked once by YProvider.connect() on
 				// initial connection.  y-partyserver's internal reconnect loop
 				// (setupWS) reuses provider.url directly without re-calling
@@ -444,13 +440,9 @@ export class VaultSync {
 				// ticket. See docs/architecture.md § Authentication and schema
 				// admission.
 				const ticketResult = this._getSocketTicket ? await this._getSocketTicket() : null;
-				if (ticketResult) {
-					p.ticket = ticketResult.value;
-					// Schedule proactive URL refresh before this ticket expires.
-					this.scheduleSocketTicketRefresh(ticketResult);
-				} else {
-					p.token = longLivedToken;
-				}
+				if (!ticketResult) throw new Error("Legacy QA sync requires a socket ticket");
+				p.ticket = ticketResult.value;
+				this.scheduleSocketTicketRefresh(ticketResult);
 				return p;
 			},
 			connect: false,

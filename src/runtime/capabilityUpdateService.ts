@@ -10,7 +10,6 @@ import {
 } from "../update/updateManifest";
 import type { VaultSyncSettings } from "../settings";
 import { attachmentSizeCapKB } from "../settings/settingsStore";
-import { scopedHttp } from "../utils/http";
 import { formatUnknown } from "../utils/format";
 import { compareSemver } from "../utils/semver";
 
@@ -31,11 +30,6 @@ export type UpdateState = {
 	pluginVersion: string;
 	latestPluginVersion: string | null;
 	pluginUpdateRecommended: boolean;
-	updateProvider: ServerCapabilities["updateProvider"] | "unknown";
-	updateRepoUrl: string | null;
-	updateActionUrl: string | null;
-	updateBootstrapUrl: string | null;
-	updateActionLabel: string;
 	legacyServerDetected: boolean;
 	pluginCompatibilityWarning: string | null;
 };
@@ -45,29 +39,7 @@ const UPDATE_MANIFEST_URLS = [
 ] as const;
 const UPDATE_MANIFEST_CACHE_MS = 24 * 60 * 60 * 1000;
 export const CAPABILITY_REFRESH_INTERVAL_MS = 30_000;
-const GITHUB_OPS_WORKFLOW_PATH = ".github/workflows/yaos-ops.yml";
-
-function buildGithubOpsBootstrapWorkflowYaml(): string {
-	return [
-		"name: YAOS Server Ops",
-		"on:",
-		"  workflow_dispatch:",
-		"    inputs:",
-		"      action: { type: choice, required: true, default: update, options: [update, revert] }",
-		"      version: { type: string, required: false }",
-		"      release_repo: { type: string, required: false, default: fountylabs/yaos }",
-		"permissions:",
-		"  contents: write",
-		"jobs:",
-		"  run:",
-		"    uses: fountylabs/yaos/.github/workflows/yaos-ops-reusable.yml@main",
-		"    with:",
-		"      action: ${{ github.event.inputs.action }}",
-		"      version: ${{ github.event.inputs.version }}",
-		"      release_repo: ${{ github.event.inputs.release_repo }}",
-		"",
-	].join("\n");
-}
+export const YAOS_RELEASES_URL = "https://github.com/fountylabs/yaos/releases";
 
 export function isServerCapabilities(value: unknown): value is ServerCapabilities {
 	if (typeof value !== "object" || value === null) return false;
@@ -156,7 +128,6 @@ export class CapabilityUpdateService {
 	private lastServerUpdateNoticeVersion: string | null = null;
 	private lastPluginUpdateNoticeVersion: string | null = null;
 	private compatibilityBlockReason: string | null = null;
-	private lastPushedUpdateMetadataFingerprint: string | null = null;
 	private legacyServerDetected = false;
 	private legacyServerNoticeShown = false;
 
@@ -167,7 +138,6 @@ export class CapabilityUpdateService {
 		this.serverCapabilities = null;
 		this.capabilityRefreshPromise = null;
 		this.lastCapabilityRefreshAt = 0;
-		this.lastPushedUpdateMetadataFingerprint = null;
 		this.legacyServerDetected = false;
 	}
 
@@ -282,7 +252,6 @@ export class CapabilityUpdateService {
 	}
 
 	getUpdateState(): UpdateState {
-		const settings = this.deps.getSettings();
 		const serverVersion = this.serverCapabilities?.serverVersion ?? null;
 		const latestServerVersion = this.updateManifest?.latestServerVersion ?? null;
 		const serverUpdateAvailable =
@@ -295,12 +264,6 @@ export class CapabilityUpdateService {
 			latestPluginVersion !== null &&
 			compareSemver(this.deps.pluginVersion, latestPluginVersion) === -1;
 
-		const effectiveRepoUrl = settings.updateRepoUrl.trim() ||
-			this.serverCapabilities?.updateRepoUrl ||
-			null;
-		const effectiveProvider = this.inferUpdateProvider(effectiveRepoUrl) ||
-			this.serverCapabilities?.updateProvider ||
-			"unknown";
 
 		let pluginCompatibilityWarning: string | null = null;
 		const minPluginVersion = this.serverCapabilities?.minPluginVersion ?? null;
@@ -325,91 +288,11 @@ export class CapabilityUpdateService {
 			pluginVersion: this.deps.pluginVersion,
 			latestPluginVersion,
 			pluginUpdateRecommended,
-			updateProvider: effectiveProvider,
-			updateRepoUrl: effectiveRepoUrl,
-			updateActionUrl: this.buildServerUpdateUrl(),
-			updateBootstrapUrl: this.buildGithubUpdaterBootstrapUrl(),
-			updateActionLabel: effectiveRepoUrl
-				? effectiveProvider === "gitlab"
-					? "your GitLab pipeline"
-					: "your GitHub workflow"
-				: "YAOS settings",
 			legacyServerDetected: this.legacyServerDetected,
 			pluginCompatibilityWarning,
 		};
 	}
 
-	buildServerUpdateUrl(): string | null {
-		const settings = this.deps.getSettings();
-		const repoUrl = settings.updateRepoUrl.trim() || this.serverCapabilities?.updateRepoUrl;
-		const provider = this.inferUpdateProvider(repoUrl) || this.serverCapabilities?.updateProvider;
-		if (!repoUrl || !provider) return null;
-		const normalizedRepoUrl = repoUrl.replace(/\/+$/, "").replace(/\.git$/, "");
-		const branch = settings.updateRepoBranch.trim() || this.serverCapabilities?.updateRepoBranch || "main";
-		if (provider === "github") {
-			return `${normalizedRepoUrl}/actions/workflows/yaos-ops.yml`;
-		}
-		if (provider === "gitlab") {
-			return `${normalizedRepoUrl}/-/pipelines/new?ref=${encodeURIComponent(branch)}`;
-		}
-		return null;
-	}
-
-	buildGithubUpdaterBootstrapUrl(): string | null {
-		const settings = this.deps.getSettings();
-		const repoUrl = settings.updateRepoUrl.trim() || this.serverCapabilities?.updateRepoUrl;
-		const provider = this.inferUpdateProvider(repoUrl) || this.serverCapabilities?.updateProvider;
-		if (!repoUrl || provider !== "github") return null;
-		const normalizedRepoUrl = repoUrl.replace(/\/+$/, "").replace(/\.git$/, "");
-		const branch = encodeURIComponent(
-			settings.updateRepoBranch.trim() || this.serverCapabilities?.updateRepoBranch || "main",
-		);
-		const filename = encodeURIComponent(GITHUB_OPS_WORKFLOW_PATH);
-		const workflowValue = encodeURIComponent(buildGithubOpsBootstrapWorkflowYaml());
-		return `${normalizedRepoUrl}/new/${branch}?filename=${filename}&value=${workflowValue}`;
-	}
-
-	async syncUpdateMetadataToServer(reason: string): Promise<void> {
-		const generation = this.accessGeneration;
-		const settings = this.deps.getSettings();
-		const host = settings.host.trim().replace(/\/$/, "");
-		const token = settings.token.trim();
-		if (!host || !token) return;
-
-		const payload = this.buildUpdateMetadataPayload();
-		if (!payload) {
-			return;
-		}
-		const fingerprint = JSON.stringify(payload);
-		if (fingerprint === this.lastPushedUpdateMetadataFingerprint) {
-			return;
-		}
-
-		try {
-			const body = await scopedHttp(host, "/api/update-metadata", token, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify(payload),
-			}, async (response) => {
-				if (!response.ok) throw new Error(`Update metadata request failed (${response.status})`);
-				return await response.json() as { capabilities?: unknown };
-			});
-			if (generation !== this.accessGeneration) return;
-			const nextCapabilities = isServerCapabilities(body?.capabilities) ? body.capabilities : null;
-			this.lastPushedUpdateMetadataFingerprint = fingerprint;
-			if (!nextCapabilities) {
-				return;
-			}
-
-			const previous = this.serverCapabilities;
-			this.serverCapabilities = nextCapabilities;
-			await this.handleCapabilityChange(previous, nextCapabilities, `metadata-sync:${reason}`);
-		} catch (err) {
-			this.deps.log(`Update metadata push (${reason}) failed: ${formatUnknown(err)}`);
-		}
-	}
 
 	private getHardCompatibilityBlockReason(): string | null {
 		if (!this.serverCapabilities) return null;
@@ -523,10 +406,7 @@ export class CapabilityUpdateService {
 			previous?.authMode !== next?.authMode ||
 			previous?.claimed !== next?.claimed ||
 			previous?.serverVersion !== next?.serverVersion ||
-			previous?.maxBlobUploadBytes !== next?.maxBlobUploadBytes ||
-			previous?.updateProvider !== next?.updateProvider ||
-			previous?.updateRepoUrl !== next?.updateRepoUrl ||
-			previous?.updateRepoBranch !== next?.updateRepoBranch;
+			previous?.maxBlobUploadBytes !== next?.maxBlobUploadBytes;
 		const capKB = attachmentSizeCapKB(next?.maxBlobUploadBytes);
 		const settings = this.deps.getSettings();
 		if (settings.maxAttachmentSizeKB > capKB) {
@@ -537,15 +417,13 @@ export class CapabilityUpdateService {
 				nextSettings.maxAttachmentSizeKB = capKB;
 			}, `capability-attachment-cap:${reason}`);
 		}
-		await this.hydrateUpdateMetadataFromCapabilities(`capability-change:${reason}`);
 		if (!changed) return;
 
 		this.deps.log(
 			`Server capabilities updated (${reason}): ` +
 			`claimed=${next?.claimed ?? "unknown"} auth=${next?.authMode ?? "unknown"} ` +
 			`attachments=${nextAttachments ?? "unknown"} snapshots=${nextSnapshots ?? "unknown"} ` +
-			`serverVersion=${next?.serverVersion ?? "unknown"} ` +
-			`updateProvider=${next?.updateProvider ?? "unknown"} updateBranch=${next?.updateRepoBranch ?? "unknown"}`,
+			`serverVersion=${next?.serverVersion ?? "unknown"}`,
 		);
 		void this.deps.persistPluginState();
 		this.deps.scheduleTraceStateSnapshot(`capabilities:${reason}`);
@@ -576,43 +454,6 @@ export class CapabilityUpdateService {
 		this.enforceCompatibilityGuard(`capability-change:${reason}`);
 	}
 
-	private async hydrateUpdateMetadataFromCapabilities(reason: string): Promise<void> {
-		const capabilities = this.serverCapabilities;
-		if (!capabilities?.updateRepoUrl) return;
-
-		const settings = this.deps.getSettings();
-		let changed = false;
-		const nextRepoUrl = !settings.updateRepoUrl.trim()
-			? capabilities.updateRepoUrl
-			: null;
-		if (nextRepoUrl) {
-			changed = true;
-		}
-		const localBranch = settings.updateRepoBranch.trim();
-		const nextBranch = (!localBranch || localBranch === "main")
-			&& capabilities.updateRepoBranch
-			&& capabilities.updateRepoBranch.trim()
-			&& capabilities.updateRepoBranch !== localBranch
-			? capabilities.updateRepoBranch
-			: null;
-		if ((!localBranch || localBranch === "main")
-			&& capabilities.updateRepoBranch
-			&& capabilities.updateRepoBranch.trim()
-			&& capabilities.updateRepoBranch !== localBranch) {
-			changed = true;
-		}
-		if (!changed) return;
-
-		this.deps.log(`Hydrated update metadata from server (${reason})`);
-		await this.deps.updateSettings((nextSettings) => {
-			if (nextRepoUrl) {
-				nextSettings.updateRepoUrl = nextRepoUrl;
-			}
-			if (nextBranch) {
-				nextSettings.updateRepoBranch = nextBranch;
-			}
-		}, reason);
-	}
 
 	private async refreshUpdateManifestInner(reason: string, force: boolean): Promise<void> {
 		const startedAt = Date.now();
@@ -685,19 +526,7 @@ export class CapabilityUpdateService {
 		const updateState = this.getUpdateState();
 		if (updateState.serverUpdateAvailable && updateState.latestServerVersion) {
 			if (this.lastServerUpdateNoticeVersion !== updateState.latestServerVersion) {
-				if (!updateState.updateActionUrl) {
-					new Notice(
-						`YAOS: server update ${updateState.latestServerVersion} is available. ` +
-						"Set your deployment repo URL in YAOS settings to enable 1-click updates.",
-						12000,
-					);
-				} else {
-					const actionLabel = updateState.updateActionLabel;
-					new Notice(
-						`YAOS: a server update (${updateState.latestServerVersion}) is available. Open ${actionLabel} to update when ready.`,
-						10000,
-					);
-				}
+				new Notice(`YAOS: server update ${updateState.latestServerVersion} is available. See YAOS Releases for manual upgrade instructions.`, 10000);
 				this.lastServerUpdateNoticeVersion = updateState.latestServerVersion;
 				this.deps.log(
 					`Update notice (${reason}): server ${updateState.serverVersion ?? "unknown"} -> ${updateState.latestServerVersion}`,
@@ -719,60 +548,14 @@ export class CapabilityUpdateService {
 		}
 	}
 
-	private inferUpdateProvider(repoUrl: string | null | undefined): "github" | "gitlab" | "unknown" | null {
-		if (!repoUrl) return null;
-		try {
-			const parsed = new URL(repoUrl);
-			const host = parsed.hostname.toLowerCase();
-			if (host.includes("github.")) return "github";
-			if (host.includes("gitlab.")) return "gitlab";
-			return "unknown";
-		} catch {
-			return null;
-		}
-	}
 
 	private maybeShowLegacyServerNotice(): void {
 		if (this.legacyServerNoticeShown) return;
 		new Notice(
-			"Legacy server detected. Sync continues, but update metadata and 1-click updater features need a newer server.",
+			"Legacy server detected. Check YAOS Releases for upgrade instructions.",
 			12000,
 		);
 		this.legacyServerNoticeShown = true;
 	}
 
-	private buildUpdateMetadataPayload(): {
-		updateProvider: "github" | "gitlab" | "unknown";
-		updateRepoUrl: string;
-		updateRepoBranch: string | null;
-	} | null {
-		const settings = this.deps.getSettings();
-		let updateRepoUrl: string | null = null;
-		const rawRepoUrl = settings.updateRepoUrl.trim();
-		if (rawRepoUrl) {
-			try {
-				const parsed = new URL(rawRepoUrl);
-				if ((parsed.protocol === "https:" || parsed.protocol === "http:")
-					&& parsed.pathname.split("/").filter(Boolean).length >= 2) {
-					parsed.search = "";
-					parsed.hash = "";
-					updateRepoUrl = parsed.toString().replace(/\/+$/, "").replace(/\.git$/i, "");
-				}
-			} catch {
-				updateRepoUrl = null;
-			}
-		}
-		if (!updateRepoUrl) {
-			return null;
-		}
-		const updateProvider = this.inferUpdateProvider(updateRepoUrl) ?? "unknown";
-
-		const branch = settings.updateRepoBranch.trim();
-		const updateRepoBranch = branch.length > 0 ? branch : (this.serverCapabilities?.updateRepoBranch ?? null);
-		return {
-			updateProvider,
-			updateRepoUrl,
-			updateRepoBranch,
-		};
-	}
 }

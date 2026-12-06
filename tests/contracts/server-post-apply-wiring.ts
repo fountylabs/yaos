@@ -17,10 +17,14 @@ const methodMatch = source.match(/handleMessage\(connection: Connection, message
 const body = methodMatch?.[1] ?? "";
 
 s.section("Test 1: post-apply echo wiring shape");
-s.check(source.includes("import { isUpdateBearingSyncMessage }"), "server imports pure classifier");
+s.check(/import \{[^}]*\bisUpdateBearingSyncMessage\b[^}]*\} from "\.\/syncMessageClassifier"/.test(source),
+	"server imports pure classifier");
 s.check(methodMatch !== null, "server defines handleMessage override");
 s.check(body.includes("const shouldEcho = isUpdateBearingSyncMessage(message);"), "classifier result is computed");
 s.check(body.includes("super.handleMessage(connection, message);"), "parent handleMessage is called");
+s.check(body.indexOf("!this.admitLegacyUpdate(connection, message)") >= 0 &&
+	body.indexOf("!this.admitLegacyUpdate(connection, message)") < body.indexOf("super.handleMessage"),
+	"legacy document admission happens before the update is applied");
 s.check(body.includes("if (shouldEcho)"), "postApply echo is gated on classifier result");
 s.check(body.includes("\"postApply\""), "postApply kind is used");
 s.check(!body.includes("finally"), "handleMessage does not echo from a finally block");

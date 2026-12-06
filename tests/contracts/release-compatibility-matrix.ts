@@ -108,7 +108,7 @@ s.section("Emitted release artifact contract");
 		JSON.stringify(embeddedManifest.protectedFiles) === JSON.stringify(["wrangler.toml"]),
 		"server archive protects only operator-owned wrangler.toml",
 	);
-	const expectedOwnedPaths = [".gitlab-ci.yml", "package.json", "package-lock.json", "scripts", "tsconfig.json", "src"];
+	const expectedOwnedPaths = ["package.json", "package-lock.json", "scripts", "tsconfig.json", "src"];
 	s.check(
 		JSON.stringify(embeddedManifest.updateOwnedPaths) === JSON.stringify(expectedOwnedPaths),
 		"server archive declares the exact update-owned path set",

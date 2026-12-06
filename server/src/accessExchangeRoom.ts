@@ -15,43 +15,21 @@ import {
 	type ExchangeResponse,
 } from "./shared/accessExchange";
 import { SERVER_SCHEMA_VERSION } from "./version";
+import { BodyLimitError, readBoundedBody } from "./shared/boundedBody";
+import { withinRoomBudget } from "./shared/documentLimits";
+import { INTERNAL_EXCHANGE_LENGTH } from "./routes/exchange";
 
 const MAX_DEVICE_SLOTS = 128;
 const MAX_RECENT_BATCHES = 256;
+const MAX_SMALL_FRAME_BYTES = 256 * 1024;
+
+interface ExchangeSlot {
+	controller: AbortController;
+	longPoll: boolean;
+}
 
 function frameError(error: ExchangeFrameError): Response {
 	return json({ error: error.code }, error.code === "payload_too_large" ? 413 : 400);
-}
-
-async function readBoundedFrame(request: Request): Promise<Uint8Array> {
-	const reader = request.body?.getReader();
-	if (!reader) throw new ExchangeFrameError("invalid_request");
-	const chunks: Uint8Array[] = [];
-	let length = 0;
-	try {
-		while (true) {
-			const chunk = await reader.read();
-			if (chunk.done) break;
-			const bytes: unknown = chunk.value;
-			if (!(bytes instanceof Uint8Array)) throw new ExchangeFrameError("invalid_request");
-			length += bytes.length;
-			if (length > MAX_EXCHANGE_BYTES) {
-				void reader.cancel().catch(() => {});
-				throw new ExchangeFrameError("payload_too_large");
-			}
-			chunks.push(bytes);
-		}
-	} finally {
-		reader.releaseLock();
-	}
-	if (chunks.length === 1) return chunks[0]!;
-	const frame = new Uint8Array(length);
-	let offset = 0;
-	for (const chunk of chunks) {
-		frame.set(chunk, offset);
-		offset += chunk.length;
-	}
-	return frame;
 }
 
 function validateStateVector(vector: Uint8Array): void {
@@ -95,9 +73,11 @@ export class AccessExchangeRoom {
 	private readonly epoch: string;
 	private readonly presence = new AccessPresence();
 	private readonly waiters = new Set<() => void>();
-	private readonly reads = new Set<string>();
-	private readonly writes = new Set<string>();
+	private readonly reads = new Map<string, ExchangeSlot>();
+	private readonly writes = new Map<string, ExchangeSlot>();
 	private readonly recentBatches = new Map<string, string>();
+	private readonly smallFrames = { active: 0, limit: 8, bytes: MAX_SMALL_FRAME_BYTES };
+	private readonly largeFrames = { active: 0, limit: 2, bytes: MAX_EXCHANGE_BYTES };
 
 	constructor(
 		private readonly document: Y.Doc,
@@ -110,27 +90,54 @@ export class AccessExchangeRoom {
 	}
 
 	async fetch(request: Request, subject: string, expiresAt: number): Promise<Response> {
+		// Small polls and edits get their own reader capacity. Always enforce its
+		// smaller byte cap on the stream, regardless of the declared size.
+		const length = request.headers.get(INTERNAL_EXCHANGE_LENGTH);
+		const frames = length !== null && Number(length) <= MAX_SMALL_FRAME_BYTES
+			? this.smallFrames : this.largeFrames;
+		if (frames.active >= frames.limit) {
+			void request.body?.cancel().catch(() => {});
+			return json({ error: "storage_unavailable" }, 503);
+		}
+		frames.active++;
 		let input: ExchangeRequest;
 		try {
-			input = decodeExchangeRequest(await readBoundedFrame(request));
+			input = decodeExchangeRequest(new Uint8Array(await readBoundedBody(request, frames.bytes)));
 			validateStateVector(input.clientStateVector);
 		} catch (error) {
+			if (error instanceof BodyLimitError) return frameError(new ExchangeFrameError("payload_too_large"));
 			return frameError(error instanceof ExchangeFrameError ? error : new ExchangeFrameError("invalid_request"));
+		} finally {
+			frames.active--;
 		}
 		if (input.documentSchemaVersion !== SERVER_SCHEMA_VERSION) return json({ error: "update_required" }, 409);
 		const device = JSON.stringify([subject, input.clientInstanceId]);
 		const slots = input.upload ? this.writes : this.reads;
-		if (slots.has(device)) return json({ error: "invalid_request" }, 409);
-		if (slots.size >= MAX_DEVICE_SLOTS) return json({ error: "storage_unavailable" }, 503);
-		slots.add(device);
+		const previous = slots.get(device);
+		if (previous) {
+			// An HTTP disconnect may leave the previous long poll waiting inside the binding.
+			// A zero-wait bootstrap can replace that poll after the client resumes.
+			if (!previous.longPoll || input.cursor !== null || input.waitMs !== 0) {
+				return json({ error: "invalid_request" }, 409);
+			}
+			previous.controller.abort();
+		} else if (slots.size >= MAX_DEVICE_SLOTS) {
+			return json({ error: "storage_unavailable" }, 503);
+		}
+		const slot = {
+			controller: new AbortController(),
+			longPoll: !input.upload && input.cursor !== null && input.waitMs > 0,
+		};
+		slots.set(device, slot);
 		try {
-			return await this.exchange(input, device, expiresAt, request.signal);
+			const signal = AbortSignal.any([request.signal, slot.controller.signal]);
+			return await this.exchange(input, device, expiresAt, signal);
 		} catch (error) {
 			if (error instanceof ExchangeFrameError) return frameError(error);
 			console.warn("[yaos-sync:exchange] could not serve a durable exchange");
 			return json({ error: "storage_unavailable" }, 503);
 		} finally {
-			slots.delete(device);
+			if (slots.get(device) === slot) slots.delete(device);
 		}
 	}
 
@@ -162,23 +169,25 @@ export class AccessExchangeRoom {
 			if (recent && recent !== batchValue) return json({ error: "invalid_request" }, 409);
 			const { store } = this.document;
 			if (store.pendingStructs || store.pendingDs) return json({ error: "storage_unavailable" }, 503);
-			let invalidUpdate = false;
+			const candidate = new Y.Doc();
 			try {
 				if (!hasDependencies(this.document, Y.decodeUpdate(upload.update))) {
 					return json({ error: "unresolved_dependencies" }, 409);
 				}
+				Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.document));
+				Y.applyUpdate(candidate, upload.update);
+				if (candidate.store.pendingStructs || candidate.store.pendingDs) {
+					return json({ error: "unresolved_dependencies" }, 409);
+				}
+				if (!withinRoomBudget(candidate)) {
+					return json({ error: "payload_too_large" }, 413);
+				}
 				Y.applyUpdate(this.document, upload.update, this);
 			} catch {
-				invalidUpdate = true;
+				return json({ error: "invalid_request" }, 400);
+			} finally {
+				candidate.destroy();
 			}
-			// No transport pending state may leak into encodeStateAsUpdate, which
-			// would otherwise include raw bytes Yjs has never integrated.
-			if (store.pendingStructs || store.pendingDs) {
-				store.pendingStructs = null;
-				store.pendingDs = null;
-				return json({ error: "unresolved_dependencies" }, 409);
-			}
-			if (invalidUpdate) return json({ error: "invalid_request" }, 400);
 			this.recentBatches.delete(batchKey);
 			this.recentBatches.set(batchKey, batchValue);
 			if (this.recentBatches.size > MAX_RECENT_BATCHES) {

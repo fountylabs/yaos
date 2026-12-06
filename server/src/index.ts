@@ -20,10 +20,25 @@ import { corsPreflight, html, json, withCors } from "./routes/http";
 import { handleSnapshotRoute } from "./routes/snapshots";
 import { handleSyncSocketRoute, parseSyncPath } from "./routes/syncSocket";
 import { handleTicketRoute } from "./routes/ticket";
-import { fetchVaultDebug, fetchVaultDocument, recordVaultTrace, compactVault } from "./routes/trace";
+import { fetchVaultDebug, recordVaultTrace, compactVault } from "./routes/trace";
 import type { AuthState, AuthStateCached, Env } from "./routes/types";
 
 const LOG_PREFIX = "[yaos-sync:worker]";
+
+function validRoomId(id: string): boolean {
+	return id.length > 0 && id.length <= 180 && id !== "." && id !== ".." && !/[/\\\p{Cc}]/u.test(id);
+}
+
+function allowedRooms(env: Env): string[] {
+	const ids = [...new Set(env.YAOS_VAULT_IDS?.split(",").map((entry) => entry.trim()).filter(Boolean))];
+	return ids.length <= 16 && ids.every(validRoomId) ? ids : [];
+}
+
+function roomAdmission(vaultId: string, env: Env): Response | null {
+	const allowed = allowedRooms(env);
+	if (allowed.length === 0) return json({ error: "room_allowlist_required" }, 503);
+	return allowed.includes(vaultId) ? null : json({ error: "room_not_allowed" }, 403);
+}
 
 // ── Route classification ──────────────────────────────────────────────────────
 //
@@ -211,6 +226,7 @@ function classifyWorkerRoute(req: Request, url: URL): WorkerRoute {
 		return { kind: "not-found" };
 	}
 	if (syncRoute) {
+		if (!validRoomId(syncRoute.vaultId)) return { kind: "not-found" };
 		return { kind: "sync-socket", vaultId: syncRoute.vaultId };
 	}
 
@@ -225,8 +241,8 @@ function classifyWorkerRoute(req: Request, url: URL): WorkerRoute {
 		if (!isKnownVaultRouteShape(req.method, vaultRoute.resource, vaultRoute.rest)) {
 			return { kind: "not-found" };
 		}
-		if (vaultRoute.resource === "sync" && (!/^\/vault\/[^/]+\/sync\/exchange$/.test(url.pathname) ||
-			/[/\\]/.test(vaultRoute.vaultId) || Array.from(vaultRoute.vaultId).some((letter) => letter.charCodeAt(0) < 32) || vaultRoute.vaultId.length > 180)) {
+		if (!validRoomId(vaultRoute.vaultId)) return { kind: "not-found" };
+		if (vaultRoute.resource === "sync" && !/^\/vault\/[^/]+\/sync\/exchange$/.test(url.pathname)) {
 			return { kind: "not-found" };
 		}
 		return {
@@ -428,6 +444,7 @@ const worker = {
 		} else if (route.kind === "vault" && route.resource === "sync") {
 			return cors(json({ error: "update_required" }, 409));
 		}
+		if (legacy && route.kind === "claim") return cors(json({ error: "access_required" }, 403));
 		if (route.kind === "cors-preflight") return cors(new Response(null, { status: 204 }));
 		if (route.kind === "access-session" && legacy) return cors(json({ error: "not found" }, 404));
 
@@ -447,6 +464,7 @@ const worker = {
 						host: url.origin,
 						deployRepo: canonicalRepoForSetup(env),
 						accessMode: !!access,
+						claimVaultId: allowedRooms(env)[0],
 					});
 				response = html(body);
 			} else if (route.kind === "mobile-setup") {
@@ -468,17 +486,20 @@ const worker = {
 					actions: ["sign_out"],
 				}) : rejectAccessWithoutYaos(authState));
 			} else if (route.kind === "claim") {
-				response = cors(await handleClaimRoute(req, env, authState));
+				response = cors(await handleClaimRoute(req, env, authState, allowedRooms(env)));
 			} else if (route.kind === "update-metadata") {
 				response = cors(await handleUpdateMetadataRoute(req, env, authState));
 			} else if (route.kind === "sync-socket") {
-				response = await handleSyncSocketRoute(req, env, authState, route.vaultId);
+				response = await handleSyncSocketRoute(req, env, authState, route.vaultId, () => roomAdmission(route.vaultId, env));
 			} else {
 				// route.kind === "vault"
 				const { vaultId, resource, rest } = route;
 
 				const authFailure = await rejectAndLogUnauthorizedVaultRequest(req, env, authState, vaultId);
-				if (authFailure) {
+				const roomFailure = authFailure ? null : roomAdmission(vaultId, env);
+				if (roomFailure) {
+					response = cors(roomFailure);
+				} else if (authFailure) {
 					response = cors(authFailure);
 				} else if (resource === "sync" && access) {
 					response = cors(await forwardExchange(req, env, vaultId, access));
@@ -493,7 +514,6 @@ const worker = {
 					response = cors(await handleBlobRoute(env, vaultId, req, rest, json));
 				} else if (resource === "snapshots") {
 					response = cors(await handleSnapshotRoute(env, vaultId, req, rest, json, {
-						fetchVaultDocument,
 						recordVaultTrace,
 					}));
 				} else {

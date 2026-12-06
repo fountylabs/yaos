@@ -6,7 +6,6 @@ import {
 	listRecentTraceEntries,
 	MAX_TRACE_ENTRY_BYTES,
 	prepareTraceEntryForStorage,
-	TRACE_SEED_AFTER_APPENDS,
 	TraceRateLimiter,
 	type TraceEntry,
 } from "../../server/src/traceStore";
@@ -237,7 +236,14 @@ class CountingStorage {
 		this.keysListed += keys.length;
 		return new Map(keys.map((k) => [k, this.data.get(k) as T]));
 	}
-	async put<T>(key: string, value: T): Promise<void> { this.puts++; this.data.set(key, value); }
+	async get<T>(key: string): Promise<T | undefined> { return structuredClone(this.data.get(key)) as T | undefined; }
+	async put<T>(key: string, value: T): Promise<void> {
+		if (!key.startsWith("trace-index:")) this.puts++;
+		this.data.set(key, structuredClone(value));
+	}
+	get storedTraces(): number {
+		return [...this.data.keys()].filter((key) => !key.startsWith("trace-index:")).length;
+	}
 	async delete(keys: string[]): Promise<number> {
 		this.deletes++;
 		let n = 0;
@@ -266,17 +272,14 @@ class CountingStorage {
 	}
 
 	s.check(storage.puts === APPENDS, `one put per append (${storage.puts})`);
-	s.check(storage.data.size <= MAX, `retention honoured (${storage.data.size} <= ${MAX})`);
+	s.check(storage.storedTraces <= MAX, `retention honoured (${storage.storedTraces} <= ${MAX})`);
 	s.check(storage.lists <= 3, `list calls are O(1), not O(n) (${storage.lists} for ${APPENDS} appends)`);
 	s.check(
 		storage.keysListed / APPENDS < 2,
 		`rows read per append is small (${(storage.keysListed / APPENDS).toFixed(2)}, naive form was ~${MAX})`,
 	);
 
-	// A short-lived instance must never list.  This is the case the first
-	// version of the fix missed: a hibernating room wakes, writes one or two
-	// traces and is evicted, so amortising over appends never pays off.  A real
-	// room was measured spending ~200 of ~344 rows per wake on exactly this.
+	// The first instance migrates the old history into a durable index.
 	{
 		const brief = new CountingStorage();
 		// Pre-existing history, as a real room has.
@@ -285,8 +288,8 @@ class CountingStorage {
 		for (let i = 0; i < 3; i++) {
 			await wake.append(brief as never, { ts: new Date(1_800_000_000_000 + i).toISOString(), event: "checkpoint-load" } as never);
 		}
-		s.check(brief.lists === 0, `a short-lived instance lists zero times (${brief.lists})`);
-		s.check(brief.keysListed === 0, `and reads zero rows to trim (${brief.keysListed})`);
+		s.check(brief.lists === 1, "one list seeds the durable index");
+		s.check(brief.storedTraces === MAX, "one wake cannot overshoot retention");
 		s.check(brief.puts === 3, "the traces were still written");
 	}
 
@@ -298,10 +301,10 @@ class CountingStorage {
 			await ring.append(bounded as never, { ts: new Date(1_900_000_000_000 + i).toISOString(), event: "e" } as never);
 		}
 		s.check(
-			bounded.data.size <= MAX + 200,
-			`stored entries stay within maxEntries + slack (${bounded.data.size} <= ${MAX + 200})`,
+			bounded.storedTraces <= MAX + 200,
+			`stored entries stay within maxEntries + slack (${bounded.storedTraces} <= ${MAX + 200})`,
 		);
-		s.check(bounded.data.size >= MAX, `and the ring stays full (${bounded.data.size} >= ${MAX})`);
+		s.check(bounded.storedTraces >= MAX, `and the ring stays full (${bounded.storedTraces} >= ${MAX})`);
 	}
 
 	// The stateless helper keeps its old behaviour: one list per call.
@@ -391,9 +394,15 @@ s.section("Test 11: the class split costs a short-lived instance no reads");
 	await wake.append(brief as never, traced("server.save.append_succeeded"));
 	await wake.append(brief as never, traced(HOT_EVENT));
 
-	s.check(brief.lists === 0, `a short-lived instance still lists zero times (${brief.lists})`);
-	s.check(brief.keysListed === 0, `and reads zero rows to trim (${brief.keysListed})`);
+	s.check(brief.lists === 2, "first wake seeds both persisted indexes");
+	s.check(brief.storedTraces === 2 * MAX_PER_CLASS, "one wake cannot overshoot retention");
 	s.check(brief.puts === 3, "the traces were still written");
+	for (let wake = 0; wake < 50; wake++) {
+		const restarted = new TraceRing(MAX_PER_CLASS);
+		await restarted.append(brief, traced("checkpoint-load"));
+		await restarted.append(brief, traced(HOT_EVENT));
+	}
+	s.check(brief.lists === 2 && brief.storedTraces === 2 * MAX_PER_CLASS, "repeated wakes reuse the index and retain exactly the cap");
 }
 
 s.section("Test 12: stored entries stay bounded across both classes");
@@ -405,12 +414,12 @@ s.section("Test 12: stored entries stay bounded across both classes");
 	}
 
 	// Each prefix trims to its own budget plus one reconciliation window.
-	const bound = 2 * (MAX_PER_CLASS + TRACE_SEED_AFTER_APPENDS);
+	const bound = 2 * MAX_PER_CLASS;
 	s.check(
-		storage.data.size <= bound,
-		`stored entries stay within 2 * (max + seed slack) (${storage.data.size} <= ${bound})`,
+		storage.storedTraces <= bound,
+		`stored entries stay within 2 * (max + seed slack) (${storage.storedTraces} <= ${bound})`,
 	);
-	s.check(storage.data.size >= MAX_PER_CLASS, `and the rings stay full (${storage.data.size})`);
+	s.check(storage.storedTraces >= MAX_PER_CLASS, `and the rings stay full (${storage.storedTraces})`);
 }
 
 s.section("Test 13: the merged read is newest-first and honours limit");

@@ -1,3 +1,6 @@
+import { handleBlobUpload, INTERNAL_BLOB_UPLOAD } from "./routes/blobs";
+import type { Env } from "./routes/types";
+
 const CLAIMED_KEY = "claimed";
 const TOKEN_HASH_KEY = "tokenHash";
 const UPDATE_PROVIDER_KEY = "updateProvider";
@@ -80,10 +83,24 @@ function normalizeUpdateRepoBranch(value: unknown): string | null {
 }
 
 export class ServerConfig {
-	constructor(private readonly state: DurableObjectState) {}
+	private uploadingBlob = false;
+
+	constructor(private readonly state: DurableObjectState, private readonly env: Env) {}
 
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
+		if (url.origin === "https://internal" && url.pathname === INTERNAL_BLOB_UPLOAD && request.method === "PUT") {
+			const vaultId = url.searchParams.get("vault");
+			const hash = url.searchParams.get("hash");
+			if (!vaultId || !hash) return json({ error: "invalid_request" }, 400);
+			if (this.uploadingBlob) return json({ error: "blob_upload_busy" }, 429);
+			this.uploadingBlob = true;
+			try {
+				return await handleBlobUpload(this.env, vaultId, hash, request, json);
+			} finally {
+				this.uploadingBlob = false;
+			}
+		}
 
 		if (request.method === "GET" && url.pathname === "/__yaos/config") {
 			return json(await this.readConfig());

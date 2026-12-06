@@ -54,7 +54,6 @@ const serverZipManifest = {
 	pluginVersion: pluginManifest.version,
 	protectedFiles: ["wrangler.toml"],
 	updateOwnedPaths: [
-		".gitlab-ci.yml",
 		"package.json",
 		"package-lock.json",
 		"scripts",
@@ -69,7 +68,6 @@ mkdirSync(serverTempDir, { recursive: true });
 for (const relativePath of [
 	"package.json",
 	"package-lock.json",
-	".gitlab-ci.yml",
 	"scripts",
 	"tsconfig.json",
 	"wrangler.toml",

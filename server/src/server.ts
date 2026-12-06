@@ -1,5 +1,7 @@
 import * as Y from "yjs";
 import { YServer } from "y-partyserver";
+import { BodyLimitError, readBoundedJson } from "./shared/boundedBody";
+import { MAX_ROOM_STATE_BYTES, withinRoomBudget } from "./shared/documentLimits";
 import type { Connection, ConnectionContext, WSMessage } from "partyserver";
 import { runSerialized, runSingleFlight } from "./asyncConcurrency";
 import {
@@ -14,6 +16,7 @@ import {
 	hasSnapshotForDay,
 	getLatestSnapshotIndex,
 	verifySnapshotExists,
+	SnapshotQuotaError,
 	applyRetention,
 	type SnapshotResult,
 } from "./snapshot";
@@ -26,7 +29,7 @@ import {
 	type TraceEntry as StoredTraceEntry,
 } from "./traceStore";
 import { trySendSvEcho, type SvEchoSendResult } from "./svEcho";
-import { isUpdateBearingSyncMessage } from "./syncMessageClassifier";
+import { isUpdateBearingSyncMessage, readSyncUpdate } from "./syncMessageClassifier";
 import { bytesToHex } from "./hex";
 import { sha256Hex } from "./hex";
 import {
@@ -120,6 +123,7 @@ export class VaultSyncServer extends YServer<Env> {
 	private exchangeRoom?: AccessExchangeRoom;
 	private exchangeIdentity?: Promise<string>;
 	private snapshotMaybeChain: Promise<void> = Promise.resolve();
+	private snapshotInFlight = false;
 	private roomMeta: RoomMeta | null = null;
 	private readonly traceRateLimiter = new TraceRateLimiter();
 	private readonly svEchoCounters: SvEchoCounters = {
@@ -240,11 +244,7 @@ export class VaultSyncServer extends YServer<Env> {
 		bytesTotal: 0,
 		bytesMax: 0,
 	};
-	/**
-	 * One ring per instance so trimming needs no per-trace `list`.  See
-	 * TraceRing: the naive form cost ~201 rows read per trace and was the whole
-	 * of this room's read amplification.
-	 */
+	/** Reuse the persisted retention index across Durable Object instances. */
 	private readonly traceRing = new TraceRing(MAX_DEBUG_TRACE_EVENTS);
 
 	private ensureDocUpdateWatcher(): void {
@@ -259,6 +259,7 @@ export class VaultSyncServer extends YServer<Env> {
 			return;
 		}
 		const shouldEcho = isUpdateBearingSyncMessage(message);
+		if (shouldEcho && !this.admitLegacyUpdate(connection, message)) return;
 		this.ensureDocUpdateWatcher();
 		const svBefore = shouldEcho ? Y.encodeStateVector(this.document) : null;
 		const updatesBefore = this.docUpdateCount;
@@ -294,6 +295,31 @@ export class VaultSyncServer extends YServer<Env> {
 			else this.updateStats.unchanged++;
 			this.updateStats.bytesTotal += updateBytes;
 			if (updateBytes > this.updateStats.bytesMax) this.updateStats.bytesMax = updateBytes;
+		}
+	}
+
+	private admitLegacyUpdate(connection: Connection, message: WSMessage): boolean {
+		const candidate = new Y.Doc();
+		try {
+			const update = readSyncUpdate(message);
+			if (update.byteLength > MAX_ROOM_STATE_BYTES) {
+				connection.close(1009, "payload_too_large");
+				return false;
+			}
+			Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.document));
+			Y.applyUpdate(candidate, update);
+			if (candidate.store.pendingStructs || candidate.store.pendingDs) {
+				connection.close(1008, "unresolved_dependencies");
+				return false;
+			}
+			if (withinRoomBudget(candidate)) return true;
+			connection.close(1009, "payload_too_large");
+			return false;
+		} catch {
+			connection.close(1008, "invalid_update");
+			return false;
+		} finally {
+			candidate.destroy();
 		}
 	}
 
@@ -366,15 +392,16 @@ export class VaultSyncServer extends YServer<Env> {
 			});
 		}
 
-		if (request.method === "POST" && url.pathname === "/__yaos/trace") {
-			let body: { event?: string; data?: Record<string, unknown> } = {};
+		if (request.method === "POST" && url.origin === "https://internal" && url.pathname === "/__yaos/trace") {
+			let body: { event?: string; data?: Record<string, unknown> } | null;
 			try {
-				body = await request.json();
-			} catch {
+				body = await readBoundedJson(request, 32 * 1024) as typeof body;
+			} catch (error) {
+				if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
 				return json({ error: "invalid json" }, 400);
 			}
 
-			if (!body.event || typeof body.event !== "string") {
+			if (typeof body?.event !== "string" || !body.event) {
 				return json({ error: "missing event" }, 400);
 			}
 
@@ -390,15 +417,9 @@ export class VaultSyncServer extends YServer<Env> {
 			return json(await this.executeEmergencyCompact());
 		}
 
-		if (request.method === "POST" && url.pathname === "/__yaos/snapshot-maybe") {
-			await this.ensureDocumentLoaded();
-			let body: { device?: string } = {};
-			try {
-				body = await request.json();
-			} catch {
-				body = {};
-			}
-			return json(await this.createDailySnapshotMaybe(body.device));
+		if (request.method === "POST" && url.origin === "https://internal" &&
+			(url.pathname === "/__yaos/snapshot-maybe" || url.pathname === "/__yaos/snapshot-manual")) {
+			return await this.handleSnapshotCreate(request, url.pathname.endsWith("-manual"));
 		}
 
 		// PartyServer internal management routes (e.g. /cdn-cgi/partyserver/set-name/)
@@ -1039,6 +1060,42 @@ export class VaultSyncServer extends YServer<Env> {
 		return await run;
 	}
 
+	private async handleSnapshotCreate(request: Request, manual: boolean): Promise<Response> {
+		const bucket = this.env.YAOS_BUCKET;
+		if (!bucket) return json({ status: "unavailable", reason: "R2 bucket not configured" });
+		if (this.snapshotInFlight) return json({ error: "snapshot_busy" }, 429);
+		this.snapshotInFlight = true;
+		try {
+			const cooldownKey = manual ? "snapshot:manual-next" : "snapshot:daily-next";
+			const now = Date.now();
+			const next = await this.ctx.storage.get<number>(cooldownKey);
+			if (next !== undefined && now < next) {
+				return manual ? json({ error: "snapshot_rate_limited" }, 429)
+					: json({ status: "noop", reason: "Snapshot check already ran recently" });
+			}
+			await this.ctx.storage.put(cooldownKey, now + 60_000);
+			const body = await readBoundedJson(request, 4096) as { device?: string } | null;
+			await this.ensureDocumentLoaded();
+			if (!manual) return json(await this.createDailySnapshotMaybe(body?.device));
+			const vaultId = this.getRoomId();
+			const previous = await getLatestSnapshotIndex(vaultId, bucket);
+			const index = await createSnapshot(this.document, vaultId, bucket, {
+				triggeredBy: body?.device, reason: "manual", pinned: true,
+			});
+			const identical = !!previous?.fullUpdateHash && previous.fullUpdateHash === index.fullUpdateHash;
+			return json({
+				status: "created", snapshotId: index.snapshotId, index,
+				snapshotIdenticalToLatest: identical, semanticUnchanged: identical,
+			});
+		} catch (error) {
+			if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
+			if (error instanceof SnapshotQuotaError) return json({ error: "snapshot_quota_exceeded" }, 507);
+			throw error;
+		} finally {
+			this.snapshotInFlight = false;
+		}
+	}
+
 	private async executeEmergencyCompact(): Promise<{
 		status: string;
 		journalBefore: { entryCount: number; totalBytes: number };
@@ -1129,7 +1186,7 @@ export class VaultSyncServer extends YServer<Env> {
 		}));
 
 		try {
-			await this.traceRing.append(this.ctx.storage, entry);
+			await this.ctx.storage.transaction((txn) => this.traceRing.append(txn, entry));
 		} catch (err) {
 			console.error(`${LOG_PREFIX} trace persist failed:`, err);
 		}

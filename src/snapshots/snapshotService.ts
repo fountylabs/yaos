@@ -16,6 +16,7 @@ import { VaultSync } from "../sync/vaultSync";
 import type { VaultSyncSettings } from "../settings";
 import type { TraceHttpContext } from "../observability/traceContext";
 import { formatUnknown } from "../utils/format";
+import { isRemotePathAllowed, parseExcludePatterns } from "../sync/exclude";
 import { SnapshotDiffModal, SnapshotListModal } from "./snapshotModals";
 
 interface SnapshotServiceDeps {
@@ -215,11 +216,16 @@ export class SnapshotService {
 					const liveVaultSync = this.deps.getVaultSync();
 					if (!liveVaultSync) return;
 
+					const patterns = parseExcludePatterns(this.deps.getSettings().excludePatterns);
+					const configDir = this.deps.app.vault.configDir;
+					const allowed = (path: string) => isRemotePathAllowed(path, patterns, configDir);
+					const allowedMarkdown = markdownPaths.filter(allowed);
+					const allowedBlobs = blobPaths.filter(allowed);
 					const backupDir = normalizePath(
 						`${this.deps.app.vault.configDir}/plugins/yaos/restore-backups/${new Date().toISOString().replace(/[:.]/g, "-")}`,
 					);
 					let backedUp = 0;
-					for (const path of markdownPaths) {
+					for (const path of allowedMarkdown) {
 						try {
 							const file = this.deps.app.vault.getAbstractFileByPath(path);
 							if (file instanceof TFile) {
@@ -242,17 +248,17 @@ export class SnapshotService {
 					}
 
 					const result = restoreFromSnapshot(snapshotDoc, liveVaultSync.ydoc, {
-						markdownPaths,
-						blobPaths,
+						markdownPaths: allowedMarkdown,
+						blobPaths: allowedBlobs,
 						device: this.deps.getSettings().deviceName,
 					});
 
-					for (const path of markdownPaths) {
+					for (const path of allowedMarkdown) {
 						await this.deps.getDiskMirror()?.flushWrite(path, true);
 					}
 
-					if (blobPaths.length > 0) {
-						const queued = this.deps.getBlobSync()?.prioritizeDownloads(blobPaths) ?? 0;
+					if (allowedBlobs.length > 0) {
+						const queued = this.deps.getBlobSync()?.prioritizeDownloads(allowedBlobs) ?? 0;
 						if (queued > 0) {
 							this.deps.log(`Restore: queued ${queued} blob downloads`);
 						}

@@ -2,9 +2,7 @@
 
 ## Deploy
 
-Use the repository's **Deploy to Cloudflare** button. It targets `server/`, provisions the Worker and Durable Object bindings, and starts unclaimed. Visit the Worker URL, claim it in the browser, and use the generated Obsidian setup link.
-
-The default deployment is Markdown-only. No `SYNC_TOKEN` or R2 bucket is required.
+Follow the [Access operations guide](access-operations.md) to configure the protected hostname, approved vault IDs, and owner-only claim. Unclaimed deployments can also use a preconfigured `SYNC_TOKEN` instead of claiming in the browser.
 
 ### Optional R2
 
@@ -24,12 +22,10 @@ The Deploy button creates a detached repository. Upstream pushes do not update i
 
 Git is the update boundary because the generated deployment is detached from upstream and already owns the Worker configuration. Re-running initial deployment can create a new project path; server self-mutation would require Cloudflare credentials. Applying a release artifact as an ordinary repository commit keeps deployment and rollback visible without either risk.
 
-1. Set the generated deployment repository URL in YAOS settings.
-2. Run **Initialize updater** once if the repository lacks the workflow.
-3. Run **Open update action** and choose update or revert.
-4. Cloudflare deploys the resulting repository commit.
-
-Update metadata uses patch semantics so a new or legacy device cannot clear established server configuration with empty values.
+1. Download the server ZIP for the reviewed release. Verify its attestation with `gh attestation verify ./yaos-server.zip --repo fountylabs/yaos --signer-workflow fountylabs/yaos/.github/workflows/release.yml`, then record its SHA-256. For an unreleased build, obtain the checksum from a trusted builder independently of the archive transfer.
+2. From a clean branch in the deployment checkout, use Node.js and Python 3 to run the updater script from the reviewed source revision. Set `YAOS_RELEASE_FILE` to the archive's absolute path and `YAOS_RELEASE_SHA256` to the verified digest. Use the script from the reviewed YAOS Access source even if the deployment checkout still contains an older updater.
+3. Review the generated diff and apply the configuration in the [migration guide](access-operations.md#migrate-an-existing-vault). Run a Wrangler dry run and submit the deployment change for review. Merging to a branch monitored by Workers Builds can trigger a live deploy.
+4. Follow the [Access rollback procedure](access-operations.md#roll-back) if the rollout needs to be reversed.
 
 ## Local development
 
@@ -43,11 +39,11 @@ npm run test:ci
 Run the Worker directly when needed:
 
 ```sh
-cd server
-npm run dev -- --var SYNC_TOKEN:dev-sync-token
+npm run test:integration:worker
+npm run test:integration:access
 ```
 
-Without `SYNC_TOKEN`, the local server starts unclaimed and can be claimed through the browser.
+The harnesses configure loopback Wrangler with isolated storage, fixture credentials, and known room IDs.
 
 ## Manual deployment
 
@@ -59,18 +55,7 @@ npm run deploy
 
 ## Authentication migration
 
-Normal WebSocket connections use short-lived `?ticket=` credentials. Legacy clients may use `?token=` during the migration window.
-
-Tickets keep the long-lived bearer token out of normal WebSocket URLs. The plugin refreshes and patches the provider URL because the current `y-partyserver` reconnect loop reuses that URL without re-running asynchronous connection parameters.
-
-After every client is ticket-aware, set:
-
-```toml
-[vars]
-YAOS_DISABLE_LEGACY_WS_TOKEN = "true"
-```
-
-Before announcing migration completion, execute BACKLOG `OPS-02`: a ticket-aware plugin must connect, an old token-query client must receive 401 before room wake, and Worker logs must show pre-auth rejection rather than a Durable Object error.
+Access mode uses authenticated HTTP. In explicit legacy mode, provision a shared credential and set `YAOS_TICKET_SIGNING_KEY` as a separate Worker secret with 64 hexadecimal characters generated from 32 random bytes. WebSocket clients use short-lived tickets or an Authorization header. Set `YAOS_DISABLE_LEGACY_WS_TOKEN` to require tickets. A bearer sent through `?token=` is rejected in either mode. Anonymous claim is disabled in legacy mode.
 
 ## Schema updates
 

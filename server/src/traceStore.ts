@@ -272,152 +272,47 @@ export function isHighVolumeTraceEvent(event: string): boolean {
  */
 export const LOW_VOLUME_TRACE_READ_RESERVE = 0.5;
 
-/**
- * Appends a ring tolerates before it reconciles with storage.
- *
- * Seeding costs one `list` over the whole prefix, so doing it on the first
- * append charges every short-lived instance ~maxEntries rows read.  That is the
- * common case: a hibernating room wakes, writes a checkpoint-load trace or two,
- * and is evicted again — measured at ~200 of the ~344 rows a single wake of a
- * real room cost.  Amortising over appends does nothing for an instance that
- * only ever makes two.
- *
- * Deferring instead means an instance that appends fewer than this never lists
- * at all, and a busy one pays ~maxEntries rows per this many appends.  The
- * price is bounded overshoot: a prefix holds at most maxEntries + this many
- * entries between reconciliations, which does not affect reads because
- * listRecentTraceEntries asks for the newest N regardless.
- */
-export const TRACE_SEED_AFTER_APPENDS = 200;
-
 export function createTraceKey(ts = Date.now()): string {
 	return `${TRACE_KEY_PREFIX}${paddedTimestamp(ts)}:${randomSuffix()}`;
 }
 
-/**
- * Append-and-trim ring over one key prefix.
- *
- * WHY THIS IS A CLASS AND NOT A FUNCTION
- *
- * The obvious implementation — put the entry, then list the prefix to find what
- * to evict — costs one `list` per trace.  On a SQLite-backed Durable Object the
- * KV API is billed as SQL rows, and a `list` with `limit: maxEntries + 1` reads
- * up to that many rows.  At maxEntries = 200 that is ~201 rows read for every
- * ~2 rows written, and since a trace is recorded per inbound sync message it
- * dominated the room's entire storage profile.
- *
- * Measured in production, 300 update messages against one room:
- *
- *   rowsRead 43,696   rowsWritten 455   ratio 96.0
- *   => 143 rows read per trace (below 201 only because the ring was filling)
- *
- * That ratio held at 80-101 across every day of a 30-day window on two
- * separate vaults, and was the entire read-amplification story: the journal
- * COUNT/SUM in the doc store accounts for barely a tenth of it.
- *
- * Keeping the key list in memory removes the per-trace `list` entirely.  One
- * `list` seeds the ring per Durable Object instance, and eviction then deletes
- * known keys directly.
- */
-class TracePrefixRing {
-	/** Stored keys, oldest first.  null until seeded from storage. */
-	private keys: string[] | null = null;
-	/** Appends made by this instance while unseeded, or since the last re-seed. */
-	private appendsSinceSeed = 0;
-
-	private readonly seedAfterAppends: number;
-
-	/**
-	 * @param seedAfterAppends appends tolerated before reconciling with storage.
-	 *   Defaults to TRACE_SEED_AFTER_APPENDS.  Pass 1 to reconcile on every
-	 *   append, which is what the stateless helper needs to keep its exact
-	 *   retention semantics.
-	 */
-	constructor(
-		private readonly prefix: string,
-		private readonly maxEntries: number,
-		seedAfterAppends = TRACE_SEED_AFTER_APPENDS,
-	) {
-		this.seedAfterAppends = Math.max(1, seedAfterAppends);
-	}
-
-	async append(storage: TraceStorageLike, entry: TraceEntry): Promise<void> {
-		const traceTs = Date.parse(entry.ts);
-		const ts = Number.isFinite(traceTs) ? traceTs : Date.now();
-		const key = `${this.prefix}${paddedTimestamp(ts)}:${randomSuffix()}`;
-		await storage.put(key, entry);
-		if (this.maxEntries <= 0) return;
-
-		this.appendsSinceSeed++;
-
-		// Held in a local: `this.keys` is a mutable field, so TypeScript discards
-		// any narrowing across the awaits below.
-		const cached = this.keys;
-		if (cached !== null && this.appendsSinceSeed < this.seedAfterAppends) {
-			cached.push(key);
-			const excess = cached.length - this.maxEntries;
-			if (excess <= 0) return;
-			await storage.delete(cached.splice(0, excess));
-			return;
-		}
-		if (cached === null && this.appendsSinceSeed < this.seedAfterAppends) {
-			// Unseeded and still within the tolerated overshoot: skip the list
-			// entirely.  Most instances never get past this branch.
-			return;
-		}
-
-		// Reconcile with storage.  Listed AFTER the put, so `key` is included.
-		const stored = await storage.list<TraceEntry>({ prefix: this.prefix });
-		const keys = Array.from(stored.keys());
-		this.appendsSinceSeed = 0;
-		this.keys = keys;
-
-		const excess = keys.length - this.maxEntries;
-		if (excess <= 0) return;
-		await storage.delete(keys.splice(0, excess));
-	}
-}
-
-/**
- * One ring per event class, so a flood of high-volume events cannot evict the
- * rare ones that are actually diagnostic.
- *
- * Each class gets the full `maxEntriesPerClass` budget rather than a slice of a
- * shared one: retention depth costs nothing in rows written (a trimmed entry is
- * deleted either way) and reads are capped by `limit`, not by what is stored.
- *
- * Stored entries stay bounded at 2 * (maxEntriesPerClass +
- * TRACE_SEED_AFTER_APPENDS) — 800 at the server's cap of 200 — because each
- * prefix trims to its own budget plus one reconciliation window of overshoot.
- */
+/** Keeps the retention index in the same transaction as the trace rows. */
 export class TraceRing {
-	private readonly highVolume: TracePrefixRing;
-	private readonly lowVolume: TracePrefixRing;
+	constructor(private readonly maxEntriesPerClass: number) {}
 
-	constructor(maxEntriesPerClass: number) {
-		this.highVolume = new TracePrefixRing(TRACE_HIGH_VOLUME_KEY_PREFIX, maxEntriesPerClass);
-		this.lowVolume = new TracePrefixRing(TRACE_KEY_PREFIX, maxEntriesPerClass);
-	}
-
-	async append(storage: TraceStorageLike, entry: TraceEntry): Promise<void> {
-		const ring = isHighVolumeTraceEvent(entry.event) ? this.highVolume : this.lowVolume;
-		await ring.append(storage, entry);
+	async append(storage: TraceStorageLike & {
+		get<T>(key: string): Promise<T | undefined>;
+	}, entry: TraceEntry): Promise<void> {
+		if (this.maxEntriesPerClass <= 0) return;
+		const prefix = isHighVolumeTraceEvent(entry.event) ? TRACE_HIGH_VOLUME_KEY_PREFIX : TRACE_KEY_PREFIX;
+		const indexKey = `trace-index:${prefix}`;
+		let keys = await storage.get<string[]>(indexKey);
+		if (!keys) {
+			// Gradually retire any inherited overshoot in bounded batches.
+			const page = await storage.list({ prefix, reverse: true, limit: this.maxEntriesPerClass + 129 });
+			const newestFirst = [...page.keys()];
+			keys = newestFirst.slice(0, this.maxEntriesPerClass).reverse();
+			const excess = newestFirst.slice(this.maxEntriesPerClass);
+			if (excess.length > 0) await storage.delete(excess.slice(0, 128));
+			if (excess.length > 128) return;
+		}
+		const ts = Date.parse(entry.ts);
+		const key = `${prefix}${paddedTimestamp(Number.isFinite(ts) ? ts : Date.now())}:${randomSuffix()}`;
+		keys.push(key);
+		keys.sort();
+		const excess = keys.splice(0, Math.max(0, keys.length - this.maxEntriesPerClass));
+		if (excess.length) await storage.delete(excess);
+		if (!excess.includes(key)) await storage.put(key, entry);
+		await storage.put(indexKey, keys);
 	}
 }
 
-/**
- * Stateless append.  Equivalent to a single-use ring over the low-volume
- * prefix, so it still pays one `list` per call and keeps exact retention —
- * retained for callers that have nowhere to keep state, and for tests that
- * assert retention semantics directly.  Long-lived callers should hold a
- * TraceRing instead; see the note on TracePrefixRing.
- */
-export async function appendTraceEntry(
-	storage: TraceStorageLike,
-	entry: TraceEntry,
-	maxEntries: number,
-): Promise<void> {
-	await new TracePrefixRing(TRACE_KEY_PREFIX, maxEntries, 1).append(storage, entry);
+export async function appendTraceEntry(storage: TraceStorageLike, entry: TraceEntry, maxEntries: number): Promise<void> {
+	if (maxEntries <= 0) return;
+	const ts = Date.parse(entry.ts);
+	await storage.put(createTraceKey(Number.isFinite(ts) ? ts : Date.now()), entry);
+	const keys = [...(await storage.list({ prefix: TRACE_KEY_PREFIX })).keys()];
+	if (keys.length > maxEntries) await storage.delete(keys.slice(0, keys.length - maxEntries));
 }
 
 interface TraceRow {

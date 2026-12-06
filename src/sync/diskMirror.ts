@@ -12,6 +12,8 @@ import {
 } from "./frontmatterGuard";
 import { isLocalOrigin } from "./origins";
 import { contentBaselineHash } from "./diskIndex";
+import { isRemotePathAllowed } from "./exclude";
+import { isMarkdownConflictArtifactPath } from "./markdownConflictArtifact";
 import { PreservedUnresolvedRegistry, type PreservedUnresolvedEntry, type PreservedUnresolvedReason } from "./preservedUnresolved";
 export { isLocalOrigin };
 
@@ -167,6 +169,8 @@ export class DiskMirror {
 		private getDeviceName: () => string = () => "unknown-device",
 		initialPreservedUnresolved: PreservedUnresolvedEntry[] = [],
 		private onPreservedUnresolvedChanged?: () => void,
+		private isMarkdownPathSyncable: (path: string) => boolean = () => true,
+		private getMaxFileBytes: () => number = () => Infinity,
 	) {
 		this.debug = debug;
 		this.preservedUnresolved = new PreservedUnresolvedRegistry(
@@ -211,13 +215,15 @@ export class DiskMirror {
 			for (const change of batch.changes) {
 				switch (change.kind) {
 					case "deleted": {
-						const path = normalizePath(change.path);
-						const baselineText = yTextToString(this.vaultSync.idToText.get(change.fileId));
+						const path = change.path;
+						if (!this.canMaterialize(path)) break;
+						const text = this.vaultSync.idToText.get(change.fileId);
+						const baselineText = text && text.length <= this.getMaxFileBytes() ? yTextToString(text) : null;
 						void this.handleRemoteDelete(path, { baselineText });
 						break;
 					}
 					case "revived": {
-						this.scheduleWrite(normalizePath(change.path));
+						this.scheduleWrite(change.path);
 						break;
 					}
 					case "path-changed": {
@@ -226,8 +232,8 @@ export class DiskMirror {
 						// trigger a disk rename — there is no live file to rename.
 						if (!change.isDeleted) {
 							void this.handleRemoteRename(
-								normalizePath(change.previousPath),
-								normalizePath(change.nextPath),
+								change.previousPath,
+								change.nextPath,
 							);
 						}
 						break;
@@ -235,7 +241,7 @@ export class DiskMirror {
 					case "added": {
 						// New file received from remote — schedule write if active.
 						if (!change.next.deletedAt && !change.next.deleted) {
-							this.scheduleWrite(normalizePath(change.next.path));
+							this.scheduleWrite(change.next.path);
 						}
 						break;
 					}
@@ -385,7 +391,14 @@ export class DiskMirror {
 	// Write scheduling (debounce + concurrency-limited queue)
 	// -------------------------------------------------------------------
 
+	private canMaterialize(path: string): boolean {
+		return isRemotePathAllowed(path, [], this.app.vault?.configDir)
+			&& !isMarkdownConflictArtifactPath(path)
+			&& this.isMarkdownPathSyncable(path);
+	}
+
 	scheduleWrite(path: string): void {
+		if (!this.canMaterialize(path)) return;
 		path = normalizePath(path);
 		if (this.openPaths.has(path)) {
 			this.scheduleOpenWrite(path);
@@ -501,17 +514,22 @@ export class DiskMirror {
 	// -------------------------------------------------------------------
 
 	async flushWrite(path: string, force = false): Promise<void> {
+		if (!this.canMaterialize(path)) return;
 		path = normalizePath(path);
 		return this.runPathWriteLocked(path, () => this.flushWriteUnlocked(path, force));
 	}
 
 	private async flushWriteUnlocked(path: string, force: boolean): Promise<void> {
+		if (!this.canMaterialize(path)) return;
 		const ytext = this.vaultSync.getTextForPath(path);
 		if (!ytext) {
 			this.log(`flushWrite: no Y.Text for "${path}", skipping`);
 			return;
 		}
+		const maxBytes = this.getMaxFileBytes();
+		if (ytext.length > maxBytes) return;
 		const content = ytext.toJSON();
+		if (new TextEncoder().encode(content).byteLength > maxBytes) return;
 
 		if (!force && this.openPaths.has(path)) {
 			if (
@@ -632,6 +650,7 @@ export class DiskMirror {
 		path: string,
 		options: { baselineText?: string | null } = {},
 	): Promise<void> {
+		if (!this.canMaterialize(path)) return;
 		const normalized = normalizePath(path);
 		const wasOpen = this.openPaths.has(normalized);
 		const wasObserved = this.textObservers.has(normalized);
@@ -864,6 +883,7 @@ export class DiskMirror {
 	}
 
 	private async handleRemoteRename(oldPath: string, newPath: string): Promise<void> {
+		if (!this.canMaterialize(oldPath) || !this.canMaterialize(newPath)) return;
 		const oldNormalized = normalizePath(oldPath);
 		const newNormalized = normalizePath(newPath);
 		if (oldNormalized === newNormalized) return;

@@ -2,6 +2,7 @@ interface SetupPageOptions {
 	host: string;
 	deployRepo?: string;
 	accessMode?: boolean;
+	claimVaultId?: string;
 }
 
 interface RunningPageOptions {
@@ -292,7 +293,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
     }
   </style>
 </head>
-<body>
+<body data-claim-vault-id="${escapeHtml(options.claimVaultId ?? "")}">
   <main class="card">
 
     <div id="initial-view">
@@ -461,7 +462,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
 	      claimButton.disabled = true;
 	      statusEl.textContent = "Claiming server...";
 	      const token = randomToken();
-	      const vaultId = randomVaultId();
+	      const vaultId = document.body.dataset.claimVaultId || randomVaultId();
 
 	      try {
 	        const res = await fetch("/claim", {

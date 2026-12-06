@@ -74,6 +74,7 @@ async function startWorker() {
 		"--persist-to", join(temp, "state"), "--env-file", envFile,
 		"--var", `YAOS_PUBLIC_ORIGIN:${canonicalOrigin}`, "--var", `YAOS_ACCESS_TEAM_DOMAIN:${issuer}`,
 		"--var", `YAOS_ACCESS_AUD:${aud}`, "--var", `YAOS_CORS_ORIGINS:${webviewOrigin}`,
+		"--var", "YAOS_VAULT_IDS:local-access-check",
 	], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
 	const stop = async () => {
 		if (child.exitCode !== null || child.signalCode !== null) return;
@@ -139,6 +140,9 @@ try {
 	assert.equal(readField(await capabilities.json(), "authMode"), "access-plus-yaos");
 	const session = await request("/api/auth/session", owner);
 	assert.deepEqual(await session.json(), { subject: "owner", owner: true, actions: ["sign_out"] });
+	const unlistedRoom = await request("/vault/unlisted-vault/snapshots", member);
+	assert.equal(unlistedRoom.status, 403);
+	assert.deepEqual(await unlistedRoom.json(), { error: "room_not_allowed" });
 	const preflight = await request(exchangePath, undefined, { method: "OPTIONS", headers: {
 		Origin: webviewOrigin, "Access-Control-Request-Method": "POST",
 		"Access-Control-Request-Headers": "authorization,x-yaos-token,content-type",
@@ -161,7 +165,8 @@ try {
 	const vector = Y.encodeStateVector(desktop.doc);
 	note.delete(2, 8);
 	assert.deepEqual(Y.encodeStateVector(desktop.doc), vector);
-	assert(await desktop.provider.waitForCurrentRevision(8000), "deletion did not receive a durable receipt");
+	assert(await desktop.provider.waitForCurrentRevision(8000),
+		`deletion did not receive a durable receipt (provider errors: ${desktop.errors.join(", ")})`);
 	await waitFor(() => mobile.doc.getText("plain-test-note").toString() === "a change", "peer did not receive deletion");
 	assert.deepEqual([...desktop.errors, ...mobile.errors], []);
 	console.log("PASS two real HTTP providers exchanged an edit and an equal-vector deletion with durable receipts");
@@ -175,7 +180,8 @@ try {
 	assert.equal(desktop.doc.getText("mobile-offline-note").toString(), "");
 	page.hidden = false;
 	page.dispatchEvent(new Event("visibilitychange"));
-	assert(await mobile.provider.waitForCurrentRevision(8000), "resumed mobile client did not deliver its edit");
+	assert(await mobile.provider.waitForCurrentRevision(8000),
+		`resumed mobile client did not deliver its edit (provider errors: ${mobile.errors.join(", ")})`);
 	await waitFor(() => desktop.doc.getText("mobile-offline-note").toString() === "made while suspended", "peer did not receive the resumed edit");
 	console.log("PASS simulated mobile backgrounding stopped requests and resume delivered the retained edit");
 
@@ -188,12 +194,25 @@ try {
 	const storedBlob = await request(`${vaultPath}/blobs/${hash}`, owner);
 	assert.equal(storedBlob.status, 200);
 	assert.deepEqual(Buffer.from(await storedBlob.arrayBuffer()), blob);
+	desktop.doc.transact(() => {
+		desktop.doc.getMap("sys").set("schemaVersion", SCHEMA_VERSION);
+		const meta = new Y.Map();
+		meta.set("path", "Snapshot fixture.md");
+		desktop.doc.getMap("meta").set("snapshot-fixture", meta);
+	});
+	assert(await desktop.provider.waitForCurrentRevision(8000), "snapshot metadata did not reach the Worker");
 	const snapshot = await jsonPost(vaultPath + "/snapshots", owner, { device: "wrangler-fixture" });
 	assert.equal(snapshot.status, 200);
 	const snapshotResult = await snapshot.json();
 	const snapshotId = readField(snapshotResult, "snapshotId");
 	assert.equal(readField(snapshotResult, "status"), "created");
 	assert.equal(typeof snapshotId, "string");
+	const snapshots = await request(vaultPath + "/snapshots", member);
+	assert.equal(snapshots.status, 200);
+	const snapshotIndexes = readField(await snapshots.json(), "snapshots");
+	assert(Array.isArray(snapshotIndexes));
+	assert.equal(readField(snapshotIndexes[0], "markdownFileCount"), 1);
+	assert.equal((await jsonPost(vaultPath + "/snapshots", owner, {})).status, 429);
 	console.log("PASS authenticated attachment upload/download and snapshot creation against local R2");
 
 	for (const client of clients.splice(0)) client.close();
@@ -221,6 +240,7 @@ try {
 	} finally { restored.destroy(); }
 	const snapshotBytes = await request(`${vaultPath}/snapshots/${snapshotId}`, member);
 	assert.equal(snapshotBytes.status, 200);
+	assert.equal((await jsonPost(vaultPath + "/snapshots", owner, {})).status, 429);
 	const snapshotDoc = new Y.Doc();
 	try {
 		Y.applyUpdate(snapshotDoc, gunzipSync(new Uint8Array(await snapshotBytes.arrayBuffer())));

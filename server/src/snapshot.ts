@@ -2,6 +2,10 @@ import * as Y from "yjs";
 import { gzipSync } from "fflate";
 import { mapWithConcurrency } from "./shared/concurrency";
 import { sha256Hex } from "./hex";
+import { fitsR2Budget } from "./r2Budget";
+import { MAX_SNAPSHOT_DOCUMENT_BYTES } from "./shared/documentLimits";
+import { readMetaPath, isMetaDeleted } from "./documentSummary";
+import { usesLegacyPathModel } from "./schemaModel";
 
 // -------------------------------------------------------------------
 // Types
@@ -103,6 +107,8 @@ export interface RetentionOptions {
 }
 
 const SNAPSHOT_FETCH_CONCURRENCY = 4;
+const SNAPSHOT_BUDGET = { objects: 512, bytes: 2 * 1024 ** 3 };
+export class SnapshotQuotaError extends Error {}
 
 export function today(): string {
 	return new Date().toISOString().slice(0, 10);
@@ -136,12 +142,13 @@ function normalizeBytes(data: ArrayBuffer | ArrayBufferView): Uint8Array {
 
 async function listAllKeys(bucket: R2Bucket, prefix: string): Promise<string[]> {
 	const keys: string[] = [];
+	const scanLimit = 4096;
 	let cursor: string | undefined;
 
 	while (true) {
 		const page = await bucket.list({
 			prefix,
-			limit: 1000,
+			limit: Math.min(1000, scanLimit - keys.length),
 			cursor,
 		});
 
@@ -150,6 +157,9 @@ async function listAllKeys(bucket: R2Bucket, prefix: string): Promise<string[]> 
 		}
 
 		if (!page.truncated) break;
+		if (keys.length >= scanLimit || !page.cursor || page.cursor === cursor || !page.objects.length) {
+			throw new SnapshotQuotaError("Snapshot inventory exceeds the listing budget");
+		}
 		cursor = page.cursor;
 	}
 
@@ -327,6 +337,16 @@ async function writeLatestIndex(
 // Snapshot creation
 // -------------------------------------------------------------------
 
+function countSnapshotNotes(doc: Y.Doc): number {
+	if (usesLegacyPathModel(doc)) return doc.getMap("pathToId").size;
+	const activePaths = new Set<string>();
+	doc.getMap("meta").forEach((value) => {
+		const path = readMetaPath(value);
+		if (path && !isMetaDeleted(value)) activePaths.add(path);
+	});
+	return activePaths.size;
+}
+
 export async function createSnapshot(
 	ydoc: Y.Doc,
 	vaultId: string,
@@ -347,9 +367,9 @@ export async function createSnapshot(
 
 	// Use precomputed raw update if available (avoids double O(doc) encode)
 	const rawUpdate = opts.precomputedRawUpdate ?? Y.encodeStateAsUpdate(ydoc);
+	if (rawUpdate.byteLength > MAX_SNAPSHOT_DOCUMENT_BYTES) throw new SnapshotQuotaError();
 	const compressed = gzipSync(rawUpdate);
 
-	const pathToId = ydoc.getMap<string>("pathToId");
 	const pathToBlob = ydoc.getMap<unknown>("pathToBlob");
 	const sys = ydoc.getMap<unknown>("sys");
 
@@ -357,7 +377,7 @@ export async function createSnapshot(
 	pathToBlob.forEach((ref: unknown) => {
 		if (!ref || typeof ref !== "object" || !("hash" in ref)) return;
 		const hash = (ref as { hash?: unknown }).hash;
-		if (typeof hash === "string") {
+		if (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash)) {
 			referencedBlobHashes.push(hash);
 		}
 	});
@@ -375,7 +395,7 @@ export async function createSnapshot(
 		createdAt: new Date().toISOString(),
 		day,
 		schemaVersion: sys.get("schemaVersion") as number | undefined,
-		markdownFileCount: pathToId.size,
+		markdownFileCount: countSnapshotNotes(ydoc),
 		blobFileCount: pathToBlob.size,
 		crdtSizeBytes: compressed.byteLength,
 		crdtRawSizeBytes: rawUpdate.byteLength,
@@ -386,6 +406,12 @@ export async function createSnapshot(
 		pinned,
 		reason,
 	};
+	const indexJson = JSON.stringify(index);
+	// Allow space for the payload, its index, and a replacement latest pointer.
+	if (!await fitsR2Budget(bucket, `v1/${vaultId}/snapshots/`, 3,
+		compressed.byteLength + 2 * new TextEncoder().encode(indexJson).byteLength, SNAPSHOT_BUDGET)) {
+		throw new SnapshotQuotaError();
+	}
 
 	// Write payload and index first. Pointer MUST come after.
 	// If pointer writes before payload is durable, we get a corrupt
@@ -396,7 +422,7 @@ export async function createSnapshot(
 				contentType: "application/gzip",
 			},
 		}),
-		bucket.put(`${prefix}/index.json`, JSON.stringify(index), {
+		bucket.put(`${prefix}/index.json`, indexJson, {
 			httpMetadata: {
 				contentType: "application/json",
 			},

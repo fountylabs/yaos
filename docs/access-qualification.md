@@ -23,6 +23,16 @@ The installable YAOS Access 2.2.0 package at `b51c86ee6370568f2a0926a2f534183626
 
 The Android OAuth and cold-reopen checks were first verified at `045435a0`. The final build changed the settings status display and reran Android suspend, resume and durable sync. Device-specific Cloudflare policy behavior, token renewal with the hosted provider, Wi-Fi/cellular switching, and snapshot restoration remain in the live procedure.
 
+### Security remediation follow-up
+
+The follow-up used the same populated synthetic Wrangler vault and saved local grants in Obsidian 1.15.1 on Windows and Android. An earlier pass checked that incoming excluded notes stayed off Android's disk and that alternate setup links left both configured profiles intact.
+
+On the repackaged client, a controlled Windows edit matched the editor that remained open on Android and the persisted Worker state at revision 85. Android then downloaded a Windows-created snapshot. It restored and backed up the allowed note, and skipped the excluded selection. Windows and the Worker retained the excluded note's newer text at revision 90.
+
+After the local Worker restarted with the same store, a post-resume Android edit appeared in the Windows editor and persisted at revision 106. A newly created snapshot listed five notes. The Worker regression suite separately covers reconnect when the previous long poll is still running.
+
+The tested package SHA-256 was `159cd7036e615fd36f96a8d7aa960e17b1a7eb67e65e4937b077379584d56758`. This follow-up used saved grants and covered one writer in a note open on both devices. Attachment restore, fresh sign-in, and simultaneous editing remain in the live procedure.
+
 ## Live procedure
 
 1. Use the isolated deployment in the [operations guide](access-operations.md). Record the source SHA, Worker version, app AUD hash, Windows and Android versions, Obsidian versions and plugin build. Use a dedicated test vault, an allowed owner account, an allowed non-owner account and a denied test identity. Keep vault contents and authentication values out of the report.

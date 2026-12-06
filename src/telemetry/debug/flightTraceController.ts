@@ -9,7 +9,7 @@ import {
 import { FLIGHT_KIND, FLIGHT_TAXONOMY_VERSION } from "../../observability/flightTaxonomy";
 import type { FlightExportResult, TraceContext } from "./flightEvents";
 import { PathIdentityResolver, deriveSaltFingerprint, deriveVaultPathSalt } from "./pathIdentity";
-import { buildTraceHeader, type TraceHeaderStateInput } from "../diagnostics/diagnosticsBundle";
+import { buildShareableTraceEvents, buildTraceHeader, type TraceHeaderStateInput } from "../diagnostics/diagnosticsBundle";
 import { sha256Hex, getOrCreateLocalDeviceId } from "../../sync/indexedDbCandidateStore";
 
 export type FlightTraceDeps = {
@@ -280,6 +280,10 @@ export class FlightTraceController {
 		if (!combinedContent && segmentCount === 0) {
 			return { ok: false, reason: "write-failed" };
 		}
+		if (!includeFilenames) {
+			const shareable = buildShareableTraceEvents(combinedContent);
+			combinedContent = shareable.length > 0 ? shareable.join("\n") + "\n" : "";
+		}
 
 		const state = await this.deps.collectTraceHeaderInput().catch((err: unknown) => {
 			this.deps.log(`debug trace export: header state unavailable: ${String(err)}`);
@@ -314,9 +318,7 @@ export class FlightTraceController {
 					pathDirectory: this.pathIdentity?.directory() ?? [],
 				},
 			},
-			// Same salt as the recorder's pseudonyms: paths the redactor catches
-			// inside free-form text land in the same namespace as the event lines.
-			{ redacted: !includeFilenames, salt: this.pathSalt ?? undefined },
+			{ redacted: !includeFilenames },
 		);
 
 		if (leakDetected) {

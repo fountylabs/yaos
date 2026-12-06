@@ -2,9 +2,13 @@ import { mapWithConcurrency } from "../shared/concurrency";
 import { MAX_BLOB_UPLOAD_BYTES } from "../contracts";
 import { blobKey } from "../snapshot";
 import type { Env, JsonResponse } from "./types";
+import { BodyLimitError, readBoundedBody, readBoundedJson } from "../shared/boundedBody";
+import { fitsR2Budget } from "../r2Budget";
 
 const EXISTS_BATCH_LIMIT = 50;
 const R2_HEAD_CONCURRENCY = 4;
+const BLOB_BUDGET = { objects: 4000, bytes: 2 * 1024 ** 3 };
+export const INTERNAL_BLOB_UPLOAD = "/__yaos/blob-upload";
 
 function isValidHash(hash: string): boolean {
 	return /^[0-9a-f]{64}$/.test(hash);
@@ -42,7 +46,21 @@ export async function handleBlobRoute(
 	}
 
 	if (req.method === "PUT" && rest.length === 1) {
-		return await handleBlobUpload(env, vaultId, hash, req, json);
+		if (!env.YAOS_BUCKET) return json({ error: "attachments_unavailable" }, 503);
+		if (!isValidHash(hash)) return json({ error: "invalid hash" }, 400);
+		const stub = env.YAOS_CONFIG.get(env.YAOS_CONFIG.idFromName(`blob-budget:${vaultId}`));
+		const internalUrl = new URL(INTERNAL_BLOB_UPLOAD, "https://internal");
+		internalUrl.searchParams.set("vault", vaultId);
+		internalUrl.searchParams.set("hash", hash);
+		const headers = new Headers();
+		for (const name of ["Content-Length", "Content-Type"]) {
+			const value = req.headers.get(name);
+			if (value !== null) headers.set(name, value);
+		}
+		const init: RequestInit & { duplex: "half" } = {
+			method: "PUT", headers, body: req.body, signal: req.signal, duplex: "half",
+		};
+		return await stub.fetch(new Request(internalUrl, init));
 	}
 
 	if (req.method === "GET" && rest.length === 1) {
@@ -65,12 +83,13 @@ async function handleBlobExists(
 
 	let body: { hashes?: string[] };
 	try {
-		body = await req.json();
-	} catch {
+		body = await readBoundedJson(req, 8192) as typeof body;
+	} catch (error) {
+		if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
 		return json({ error: "invalid json" }, 400);
 	}
 
-	if (!Array.isArray(body.hashes)) {
+	if (!Array.isArray(body?.hashes)) {
 		return json({ error: "missing hashes array" }, 400);
 	}
 
@@ -92,7 +111,7 @@ async function handleBlobExists(
 	});
 }
 
-async function handleBlobUpload(
+export async function handleBlobUpload(
 	env: Env,
 	vaultId: string,
 	hash: string,
@@ -117,30 +136,29 @@ async function handleBlobUpload(
 		}, 413);
 	}
 
-	// Post-buffer fallback: when Content-Length is absent the pre-check above
-	// cannot fire, so we must buffer the full body before we can measure it.
-	// Cloudflare Workers provide no application-level streaming hook to abort
-	// an in-flight body read, so the Worker pays the memory cost of any
-	// oversized request whose sender omitted the Content-Length header.
-	// The check below still rejects the request and prevents an R2 write, but
-	// the protection is weaker than the header pre-check for the missing-header
-	// case.  Clients should always send Content-Length; the plugin does.
-	const body = await req.arrayBuffer();
+	let body: ArrayBuffer;
+	try {
+		body = await readBoundedBody(req, MAX_BLOB_UPLOAD_BYTES);
+	} catch (error) {
+		if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
+		throw error;
+	}
 	if (!body.byteLength) {
 		return json({ error: "missing request body" }, 400);
-	}
-	if (body.byteLength > MAX_BLOB_UPLOAD_BYTES) {
-		return json({
-			error: `contentLength exceeds max upload size (${MAX_BLOB_UPLOAD_BYTES} bytes)`,
-		}, 413);
 	}
 	const actualHash = await sha256Hex(body);
 	if (actualHash !== hash) {
 		return json({ error: "hash mismatch" }, 400);
 	}
 
+	const key = blobKey(vaultId, hash);
+	const existing = await env.YAOS_BUCKET.head(key);
+	if (!existing && !await fitsR2Budget(env.YAOS_BUCKET, `v1/${vaultId}/blobs/`, 1, body.byteLength, BLOB_BUDGET)) {
+		return json({ error: "blob_quota_exceeded" }, 507);
+	}
+	if (existing) return new Response(null, { status: 204 });
 	await env.YAOS_BUCKET.put(
-		blobKey(vaultId, hash),
+		key,
 		body,
 		{
 			httpMetadata: {

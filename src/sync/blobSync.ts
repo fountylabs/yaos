@@ -22,6 +22,8 @@ import {
 } from "obsidian";
 import type { VaultSync } from "./vaultSync";
 import { isBlobSyncable, type BlobRef } from "../types";
+import { isRemotePathAllowed } from "./exclude";
+import { readBoundedBody } from "@shared/boundedBody";
 import { ORIGIN_SEED } from "./origins";
 import {
 	appendTracePath,
@@ -53,6 +55,8 @@ export type BlobRemoteDeleteDecision =
 
 const DEBOUNCE_MS = 500;
 const MAX_RETRIES = 3;
+const MAX_PENDING_DOWNLOADS = 4096;
+const MAX_REMOTE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_RERUN_RESETS = 5;
 const RETRY_BASE_MS = 1000;
 const SUPPRESS_MS = 1000;
@@ -117,10 +121,10 @@ class BlobHttpClient {
 		}, timeoutMs);
 	}
 
-	async download(hash: string, timeoutMs: number): Promise<ArrayBuffer> {
+	async download(hash: string, timeoutMs: number, maxBytes: number): Promise<ArrayBuffer> {
 		return await scopedHttp(this.host, this.path(`/${hash}`), this.token.trim(), {}, async (response) => {
 			if (response.status !== 200) throw new Error(`Blob download failed (${response.status})`);
-			return await response.arrayBuffer();
+			return await readBoundedBody(response, maxBytes);
 		}, timeoutMs);
 	}
 
@@ -356,6 +360,7 @@ export class BlobSyncManager {
 		private trace?: TraceRecord,
 		initialPreservedUnresolved: PreservedUnresolvedEntry[] = [],
 		private onPreservedUnresolvedChanged?: () => void,
+		private getExcludePatterns: () => string[] = () => [],
 	) {
 		this.blobClient = new BlobHttpClient(
 			settings.host,
@@ -472,7 +477,8 @@ export class BlobSyncManager {
 		hash: string,
 		sizeBytes?: number,
 		retries = 0,
-	): void {
+	): boolean {
+		if (!this.canDownload(path, hash, sizeBytes)) return false;
 		const existing = this.downloadQueue.get(path);
 		if (existing) {
 			existing.hash = hash;
@@ -484,8 +490,10 @@ export class BlobSyncManager {
 			} else {
 				existing.status = "pending";
 			}
-			return;
+			return true;
 		}
+
+		if (this.downloadQueue.size >= MAX_PENDING_DOWNLOADS) return false;
 
 		this.downloadQueue.set(path, {
 			path,
@@ -496,6 +504,23 @@ export class BlobSyncManager {
 			readyAt: 0,
 			rerunResets: 0,
 		});
+		return true;
+	}
+
+	private canMaterialize(path: string): boolean {
+		return isRemotePathAllowed(path, this.getExcludePatterns(), this.app.vault.configDir)
+			&& !path.toLowerCase().endsWith(".md")
+			&& !isBlobConflictArtifactPath(path)
+			&& !this.localOnlyBlobConflictPaths.has(path);
+	}
+
+	private get maxDownloadBytes(): number {
+		return Math.min(this.maxSize || Infinity, MAX_REMOTE_ATTACHMENT_BYTES);
+	}
+
+	private canDownload(path: string, hash: string, size?: number): boolean {
+		return this.canMaterialize(path) && /^[a-f0-9]{64}$/.test(hash)
+			&& (size === undefined || (Number.isSafeInteger(size) && size >= 0 && size <= this.maxDownloadBytes));
 	}
 
 	// -------------------------------------------------------------------
@@ -641,7 +666,7 @@ export class BlobSyncManager {
 		// Collect CRDT blob paths (non-tombstoned)
 		const crdtBlobPaths = new Set<string>();
 		this.vaultSync.pathToBlob.forEach((_ref, path) => {
-			if (!this.vaultSync.isBlobTombstoned(path)) {
+			if (this.canMaterialize(path) && !this.vaultSync.isBlobTombstoned(path)) {
 				crdtBlobPaths.add(path);
 			}
 		});
@@ -650,8 +675,7 @@ export class BlobSyncManager {
 		for (const path of crdtBlobPaths) {
 			if (!diskBlobs.has(path)) {
 				const ref = this.vaultSync.pathToBlob.get(path);
-				if (ref) {
-					this.scheduleDownload(path, ref.hash, ref.size);
+				if (ref && this.scheduleDownload(path, ref.hash, ref.size)) {
 					downloadQueued++;
 				}
 			}
@@ -989,9 +1013,10 @@ export class BlobSyncManager {
 		path: string,
 		hash: string,
 		sizeBytes?: number,
-	): void {
-		this.enqueueDownload(path, hash, sizeBytes);
+	): boolean {
+		if (!this.enqueueDownload(path, hash, sizeBytes)) return false;
 		this.kickDownloadDrain();
+		return true;
 	}
 
 	/**
@@ -1003,7 +1028,7 @@ export class BlobSyncManager {
 		let queued = 0;
 		for (const path of paths) {
 			// Already queued
-			if (this.downloadQueue.has(path)) continue;
+			if (!this.canMaterialize(path) || this.downloadQueue.has(path)) continue;
 
 			// Check if file exists on disk already
 			const existing = this.app.vault.getAbstractFileByPath(
@@ -1016,8 +1041,7 @@ export class BlobSyncManager {
 			if (!ref) continue;
 			if (this.vaultSync.isBlobTombstoned(path)) continue;
 
-			this.enqueueDownload(path, ref.hash, ref.size);
-			queued++;
+			if (this.enqueueDownload(path, ref.hash, ref.size)) queued++;
 		}
 
 		if (queued > 0) {
@@ -1076,6 +1100,10 @@ export class BlobSyncManager {
 	}
 
 	private async processDownload(item: DownloadItem): Promise<void> {
+		if (!this.canDownload(item.path, item.hash, item.sizeBytes)) {
+			this.downloadQueue.delete(item.path);
+			return;
+		}
 		const start = Date.now();
 		this.log(
 			`download: started "${item.path}" (attempt ${item.retries + 1})`,
@@ -1134,6 +1162,7 @@ export class BlobSyncManager {
 			const data = await this.blobClient.download(
 				item.hash,
 				downloadTimeoutMs,
+				this.maxDownloadBytes,
 			);
 			let targetHasRemoteBytes = false;
 
@@ -1481,6 +1510,7 @@ export class BlobSyncManager {
 		path: string,
 		knownHash: string | null,
 	): Promise<void> {
+		if (!this.canMaterialize(path)) return;
 		const normalized = normalizePath(path);
 		if (this.remoteDeleteInFlight.has(normalized) && !knownHash) {
 			this.trace?.("blob", "remote-delete-duplicate-ignored", {
@@ -1825,7 +1855,8 @@ export class BlobSyncManager {
 
 		if (snapshot.downloads) {
 			for (const item of snapshot.downloads) {
-				if (!this.downloadQueue.has(item.path)) {
+				if (this.downloadQueue.size < MAX_PENDING_DOWNLOADS && !this.downloadQueue.has(item.path)
+					&& this.canDownload(item.path, item.hash, item.sizeBytes)) {
 					this.downloadQueue.set(item.path, {
 						path: item.path,
 						hash: item.hash,

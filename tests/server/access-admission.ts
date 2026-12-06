@@ -40,6 +40,7 @@ function fixtures(overrides: Partial<Env> = {}) {
 	const sync = makeTrapNamespace("Unexpected YAOS_SYNC call");
 	const bucket = new FakeR2Bucket();
 	const env = makeEnv({
+		YAOS_VAULT_IDS: "room,existing-room,test-room",
 		YAOS_AUTH_MODE: "access-plus-yaos",
 		YAOS_PUBLIC_ORIGIN: origin,
 		YAOS_ACCESS_TEAM_DOMAIN: issuer,

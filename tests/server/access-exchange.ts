@@ -251,6 +251,27 @@ s.test("waiter registration around a commit, cancellation and deadlines do not o
 	await expectError(await expired, 401, "access_required");
 });
 
+s.test("resume bootstrap replaces a long poll left running by a disconnected client", async () => {
+	const started = gate();
+	let lookups = 0;
+	const { exchange, doc } = room(undefined, undefined, async () => {
+		if (++lookups === 2) started.open();
+		return identity;
+	});
+	try {
+		const initial = await read(await call(exchange));
+		const oldPoll = call(exchange, { cursor: initial.cursor, waitMs: 10_000 });
+		await started.promise;
+		const resumed = await read(await call(exchange));
+		assert.equal(resumed.outcome, "delta");
+		assert.equal(resumed.roomIdentity, initial.roomIdentity);
+		await expectError(await oldPoll, 401, "access_required");
+		assert.equal((await read(await call(exchange, { cursor: resumed.cursor }))).outcome, "no_change");
+	} finally {
+		doc.destroy();
+	}
+});
+
 s.test("invalid frames, bad hashes, room mismatch, incompatible schema, and unreadable state fail closed", async () => {
 	const { exchange, store } = room();
 	const local = new Y.Doc();

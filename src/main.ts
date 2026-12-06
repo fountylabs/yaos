@@ -15,6 +15,7 @@ import {
 	type ServerCapabilities,
 } from "./sync/serverCapabilities";
 import { isMarkdownSyncable, isBlobSyncable } from "./types";
+import { isRemotePathAllowed } from "./sync/exclude";
 import { planCategoryRenameAction } from "./sync/policy/renameAdmissionPolicy";
 import { classifySyncPath } from "./paths/pathCategory";
 import { isCanonicalPathFileIdCollision } from "./paths/pathCollision";
@@ -297,7 +298,9 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	}
 
 	private isMarkdownPathSyncable(path: string): boolean {
-		return isMarkdownSyncable(path, this.excludePatterns, this.getRuntimeConfig().vaultConfigDir);
+		const configDir = this.getRuntimeConfig().vaultConfigDir;
+		return isMarkdownSyncable(path, this.excludePatterns, configDir)
+			&& isRemotePathAllowed(path, this.excludePatterns, configDir);
 	}
 
 	private isBlobPathSyncable(path: string): boolean {
@@ -461,9 +464,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			onEditorsNeedReconcile: (reason) => this.editorWorkspace?.onReconciled(reason),
 		});
 		this.setupLinkController = new SetupLinkController({
-			app: this.app,
 			getSettings: () => this.settings,
-			isMarkdownPathSyncable: (path) => this.isMarkdownPathSyncable(path),
 			updateSettings: (mutator, reason) => this.updateSettings(mutator, reason),
 		});
 		this.registerObsidianProtocolHandler(SETUP_ACTION, (params) => {
@@ -633,7 +634,6 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		if (this.settings.host) {
 			void this.refreshServerCapabilities("startup-background");
 			void this.refreshUpdateManifest("startup-background");
-			void this.syncUpdateMetadataToServer("startup-background");
 		}
 
 		if (!this.settings.host) {
@@ -799,10 +799,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 					// Both: try the ticket endpoint.
 					//
 					// On a clean "endpoint not found" signal (404/405/501) from an
-					// unknown-capability server, mark the cache unsupported and fall
-					// back to ?token= for this connection.  Any other failure (auth,
-					// network, 5xx) must propagate — never silently downgrade to the
-					// long-lived token.
+					// unknown-capability server, mark the ticket endpoint unsupported.
 					//
 					// force=true is used by VaultSync's proactive refresh timer to
 					// bypass the cache and always obtain a fresh ticket.
@@ -821,7 +818,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 						) {
 							// Old server confirmed: stop probing on future reconnects.
 							ticketCache.markUnsupported();
-							this.log("socket ticket endpoint not found; using legacy ?token= for this connection");
+							this.log("socket ticket endpoint not found; legacy QA sync requires tickets");
 							return null;
 						}
 						// Real failure — propagate.
@@ -887,6 +884,8 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				() => this.settings.deviceName,
 				this.preservedUnresolvedEntries,
 				() => this.persistPreservedUnresolvedState(),
+				(path) => this.isMarkdownPathSyncable(path),
+				() => Math.min(this.getRuntimeConfig().maxFileSizeBytes || Infinity, 16 * 1024 * 1024),
 			);
 			this.diskMirror.startMapObservers();
 			this.diskMirror.setFlightEventHandler((event) => this.recordFlightPathEvent(event as FlightPathEventInput));
@@ -2224,7 +2223,6 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		await this.persistPluginState();
 		this.applyRuntimeSettings(reason);
 		this.refreshStatusBar();
-		void this.syncUpdateMetadataToServer(reason);
 	}
 
 	async updateSettings(
@@ -2504,26 +2502,9 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			pluginVersion: this.manifest.version,
 			latestPluginVersion: null,
 			pluginUpdateRecommended: false,
-			updateProvider: "unknown",
-			updateRepoUrl: null,
-			updateActionUrl: null,
-			updateBootstrapUrl: null,
-			updateActionLabel: "YAOS settings",
 			legacyServerDetected: false,
 			pluginCompatibilityWarning: null,
 		};
-	}
-
-	buildServerUpdateUrl(): string | null {
-		return this.capabilityUpdateService?.buildServerUpdateUrl() ?? null;
-	}
-
-	buildGithubUpdaterBootstrapUrl(): string | null {
-		return this.capabilityUpdateService?.buildGithubUpdaterBootstrapUrl() ?? null;
-	}
-
-	private async syncUpdateMetadataToServer(reason: string): Promise<void> {
-		await this.capabilityUpdateService?.syncUpdateMetadataToServer(reason);
 	}
 
 		private showFatalSyncNotice(): void {

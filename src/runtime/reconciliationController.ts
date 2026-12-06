@@ -688,6 +688,7 @@ export class ReconciliationController {
 				// correct input, not a flattened "defer-to-crdt-flush" for everything.
 				const updatesToFlush: Array<{ path: string; baselineActionKind: BaselineActionKind }> = [];
 				for (const path of result.createdOnDisk) {
+					if (!this.deps.isMarkdownPathSyncable(path)) continue;
 					this.deps.recordFlightPathEvent?.({
 						priority: "important",
 						kind: PRODUCT_EVENT_KIND.reconcileFileDecision,
@@ -744,6 +745,7 @@ export class ReconciliationController {
 					}
 				}
 			for (const path of result.updatedOnDisk) {
+				if (!this.deps.isMarkdownPathSyncable(path)) continue;
 				const diskContent = diskFiles.get(path);
 				const ytext = vaultSync.getTextForPath(path);
 				const isOpenOrBound =
@@ -2488,6 +2490,7 @@ export class ReconciliationController {
 		reason: string,
 		source?: "crdt" | "disk" | "editor",
 	): Promise<string | null> {
+		if (!this.deps.isMarkdownPathSyncable(path)) return null;
 		const cap = evaluateConflictArtifactCap({
 			artifactsForPath: this.conflictArtifactsCreatedByPath.get(path) ?? 0,
 			artifactsInSession: this.conflictArtifactsCreatedSession,

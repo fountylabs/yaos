@@ -12,6 +12,7 @@ import type { AuthState, AuthStateCached, Env, UpdateProvider } from "./types";
 import { MAX_BLOB_UPLOAD_BYTES } from "../contracts";
 import { ACCESS_AUTH_MODE } from "./access";
 import { ACCESS_SYNC_VERSION, MAX_UPDATE_BYTES, MAX_WAIT_MS } from "../shared/accessExchange";
+import { BodyLimitError, readBoundedJson } from "../shared/boundedBody";
 
 export function getHttpAuthToken(req: Request): string | null {
 	const auth = req.headers.get("Authorization");
@@ -24,12 +25,6 @@ export function getYaosToken(req: Request, env: Env): string | null {
 	return env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE
 		? (req.headers.get("X-YAOS-Token")?.trim() || null)
 		: getHttpAuthToken(req);
-}
-
-export function getSocketAuthToken(req: Request): string | null {
-	const headerToken = getHttpAuthToken(req);
-	if (headerToken) return headerToken;
-	return new URL(req.url).searchParams.get("token");
 }
 
 async function hashToken(token: string): Promise<string> {
@@ -278,12 +273,12 @@ export function getCapabilities(
 		recommendedPluginVersion: SERVER_RECOMMENDED_PLUGIN_VERSION,
 		schemaVersion: SERVER_SCHEMA_VERSION,
 		updateProvider: options.includePrivateUpdateMetadata ? (config?.updateProvider ?? null) : null,
-		updateRepoUrl: options.includePrivateUpdateMetadata ? (config?.updateRepoUrl ?? null) : null,
-		updateRepoBranch: options.includePrivateUpdateMetadata ? (config?.updateRepoBranch ?? null) : null,
+		updateRepoUrl: null,
+		updateRepoBranch: null,
 	};
 }
 
-export async function handleClaimRoute(req: Request, env: Env, authState: AuthState): Promise<Response> {
+export async function handleClaimRoute(req: Request, env: Env, authState: AuthState, allowedRooms?: string[]): Promise<Response> {
 	const url = new URL(req.url);
 	const accessMode = env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE;
 	if (authState.claimed) {
@@ -292,8 +287,9 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 
 	let body: { token?: string; vaultId?: string } = {};
 	try {
-		body = await req.json();
-	} catch {
+		body = await readBoundedJson(req, 4096) as typeof body;
+	} catch (error) {
+		if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
 		return json({ error: accessMode ? "invalid_request" : "invalid json" }, 400);
 	}
 
@@ -306,6 +302,10 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 
 	const token = body.token.trim();
 	const vaultId = typeof body.vaultId === "string" ? body.vaultId.trim() : "";
+	if (allowedRooms && !allowedRooms.includes(vaultId)) {
+		return allowedRooms.length === 0 ? json({ error: "room_allowlist_required" }, 503)
+			: json({ error: "room_not_allowed" }, 403);
+	}
 	let mobileSetupQrDataUrl: string;
 	try {
 		// Render before the durable claim write. A renderer failure must not leave
@@ -366,8 +366,10 @@ export async function handleUpdateMetadataRoute(req: Request, env: Env, authStat
 		updateRepoBranch?: unknown;
 	} = {};
 	try {
-		body = await req.json();
-	} catch {
+		body = await readBoundedJson(req, 8192) as typeof body;
+		if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Invalid metadata");
+	} catch (error) {
+		if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
 		return json({ error: accessMode ? "invalid_request" : "invalid json" }, 400);
 	}
 

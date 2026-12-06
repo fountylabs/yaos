@@ -11,6 +11,8 @@
 
 Run **Check Cloudflare Access and sync health** from the Obsidian command palette to verify admission, protocol compatibility, the room's current persistence health and transport state. Confirm a durable receipt separately after an edit.
 
+Set `YAOS_VAULT_IDS` to a comma-separated list of up to 16 approved room IDs. A fresh server's owner setup page uses the first ID. For a migration, enter the exact existing vault ID before deploying so the Worker can open the same room. Setup links are accepted by unconfigured plugin profiles. Use YAOS Access settings to edit an existing connection.
+
 ### CORS
 
 Capture the actual `Origin` values sent by the supported Windows and Android Obsidian builds. Allow those exact origins in the Access application's CORS configuration and mirror them in `YAOS_CORS_ORIGINS`. Configure Access to answer its own preflight at the edge. Allow the routes' methods and the request headers needed by Obsidian, including `Authorization`, `X-YAOS-Token`, `Content-Type` and `Accept`. Confirm the edge and Worker expose `WWW-Authenticate` where the request is cross-origin. Verify the same rules at the discovered OAuth endpoints. Leave credentialed CORS and preflight bypass disabled. Owner browser forms use the canonical origin and the Worker-provided form token.
@@ -22,6 +24,8 @@ Capture the actual `Origin` values sent by the supported Windows and Android Obs
 3. Disable original YAOS in the vault. Extract the plugin archive's `main.js`, `manifest.json` and `styles.css` into `.obsidian/plugins/yaos-access/`. Enable **YAOS Access**. In a vault using a custom Obsidian config directory, use that directory in place of `.obsidian`.
 4. Run **Import original YAOS settings** with the original plugin disabled. Reload the plugin, then review the HTTPS hostname, vault ID and token in Settings. The import upgrades an HTTP origin to HTTPS. If the deployment moved to a different hostname, enter the canonical HTTPS origin and re-enter the original YAOS token. Set the trusted Access issuer and sign in separately on each device. Keep the original plugin data and local Yjs database during the rollout. A setup QR code may contain the original YAOS token and must be handled as a credential.
 5. Test a small local edit and a deletion. Confirm the exact batch received a durable receipt and another device sees both changes. Then resume normal editing and add devices one at a time.
+
+Check room size and R2 usage during the rehearsal. Sync caps encoded room state at 24 MiB and counts at most 20,000 note and attachment index entries. Per vault, uploads allow up to 4,000 blob objects and 2 GiB, and snapshot creation allows up to 512 snapshot objects and 2 GiB. Snapshot creation also has a one-minute cooldown. These write limits count existing data. Existing attachments and snapshots remain readable at quota.
 
 ## Roll back
 
