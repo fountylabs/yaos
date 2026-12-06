@@ -206,6 +206,7 @@ export class ServerAckTracker {
 	 * withdrawing receipts from them.
 	 */
 	private _serverPersistenceDegraded = false;
+	private _hasCorrelatedReceipt = false;
 
 	/**
 	 * Whether the server most recently reported that it cannot durably store
@@ -227,7 +228,26 @@ export class ServerAckTracker {
 	 * mechanism, so the label is driven by this rather than assuming.
 	 */
 	get receiptGuaranteeIsDurable(): boolean {
-		return this._lastServerGenerationEpoch !== null;
+		return this._hasCorrelatedReceipt || this._lastServerGenerationEpoch !== null;
+	}
+
+	/** Transport has matched the immutable submission and its current connection scope. */
+	recordBatchReceipt(batchId: string, through: number, latestLocalRevision: number): void {
+		this._hasCorrelatedReceipt = true;
+		this._serverPersistenceDegraded = false;
+		this._lastServerReceiptEchoAt = Date.now();
+		const confirmedCurrent = through === latestLocalRevision;
+		if (confirmedCurrent) {
+			this._serverAppliedLocalState = true;
+			this._lastConfirmedCandidateId = this._lastCandidateId;
+			this._lastKnownServerReceiptEchoAt = this._lastServerReceiptEchoAt;
+		}
+		this.trace?.("receipt", "receipt-batch-committed", { batchId, through, confirmedCurrent });
+		this._persistAsync();
+	}
+
+	recordStorageFailure(): void {
+		this._serverPersistenceDegraded = true;
 	}
 
 	recordServerSvEcho(

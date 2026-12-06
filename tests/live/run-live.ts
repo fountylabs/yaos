@@ -145,6 +145,8 @@ async function main() {
 			persistDir,
 			"--log-level",
 			"error",
+			"--var",
+			"YAOS_AUTH_MODE:legacy-yaos",
 			// Short ticket TTL for the ws-ticket-reconnect smoke test — allows
 			// post-expiry reconnect to be exercised in seconds, not 5 minutes.
 			"--var",

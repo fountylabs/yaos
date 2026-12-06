@@ -40,13 +40,13 @@ if (serverPackage.version !== serverVersion) {
 const updateManifest = {
 	latestServerVersion: serverVersion,
 	latestPluginVersion: pluginManifest.version,
-	releaseType: "compatible",
+	releaseType: "migration-required",
 	autoUpdateEligible: false,
 	minCompatibleServerVersionForPlugin,
 	minCompatiblePluginVersionForServer,
-	upgradeOrder: "either",
-	releaseNotesUrl: `https://github.com/kavinsood/yaos/releases/tag/${rootPackage.version}`,
-	upgradeGuideUrl: "https://github.com/kavinsood/yaos#updating-your-server",
+	upgradeOrder: "server-first",
+	releaseNotesUrl: `https://github.com/fountylabs/yaos/releases/tag/${rootPackage.version}`,
+	upgradeGuideUrl: "https://github.com/fountylabs/yaos/blob/main/docs/access-operations.md",
 };
 
 const serverZipManifest = {
@@ -73,6 +73,8 @@ for (const relativePath of [
 	"scripts",
 	"tsconfig.json",
 	"wrangler.toml",
+	"wrangler.staging.example.toml",
+	"access-app.example.json",
 	"src",
 ]) {
 	cpSync(resolve(rootDir, "server", relativePath), join(serverTempDir, relativePath), {

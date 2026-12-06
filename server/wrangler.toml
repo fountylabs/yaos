@@ -1,6 +1,18 @@
 name = "yaos"
 main = "src/index.ts"
 compatibility_date = "2026-03-02"
+workers_dev = false
+preview_urls = false
+
+[vars]
+YAOS_AUTH_MODE = "access-plus-yaos"
+# Set the canonical origin, Access team origin, audience, and owner identities
+# in the deployment's copy of this file. Admission requires all of them.
+# YAOS_PUBLIC_ORIGIN = "https://sync.example.com"
+# YAOS_ACCESS_TEAM_DOMAIN = "https://team.cloudflareaccess.com"
+# YAOS_ACCESS_AUD = "<Access application audience>"
+# YAOS_ACCESS_OWNER_EMAILS = "owner@example.com"
+# YAOS_CORS_ORIGINS = "<exact observed Obsidian origins, comma-separated>"
 
 [[durable_objects.bindings]]
 name = "YAOS_SYNC"
@@ -20,6 +32,7 @@ bucket_name = "yaos"
 
 [observability.logs]
 enabled = true
+invocation_logs = false
 
 # ---------------------------------------------------------------------------
 # Optional hardening variables

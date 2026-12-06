@@ -1,6 +1,7 @@
 import esbuild from "esbuild";
 import process from "process";
 import { builtinModules } from 'node:module';
+import { readFile, writeFile } from "node:fs/promises";
 
 const banner =
 `/*
@@ -63,6 +64,9 @@ if (qaProduct) {
 		},
 	});
 	await qaProductContext.rebuild();
+	// Preserve the original fixture ID for the existing loopback scenarios.
+	const manifest = JSON.parse(await readFile("manifest.json", "utf8"));
+	await writeFile("qa/obsidian-harness/product-manifest.json", JSON.stringify({ ...manifest, id: "yaos" }));
 	process.exit(0);
 }
 

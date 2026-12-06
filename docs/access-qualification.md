@@ -1,0 +1,70 @@
+# YAOS Access qualification
+
+## Release status
+
+Real Cloudflare Managed OAuth, Windows, Android, production cutover and the deployed soak are pending. Local Worker and mock-provider tests exercise specific boundaries. Record test versions and outcomes in the matrix before publication.
+
+## Live procedure
+
+1. Use the isolated deployment in the [operations guide](access-operations.md). Record the source SHA, Worker version, app AUD hash, Windows and Android versions, Obsidian versions and plugin build. Use a dedicated test vault, an allowed owner account, an allowed non-owner account and a denied test identity. Keep vault contents and authentication values out of the report.
+2. From outside the Access policy, verify requests to the canonical hostname are denied and that the Worker records no application invocations for them. Check each previously supported hostname and current preview/version URL. Confirm the R2 bucket has no public path. On the canonical hostname, verify the read-only challenge and pinned discovery documents, exact callback and effective duration. Repeat from Obsidian on both devices to confirm CORS, headers, browser return and SecretStorage across restart.
+3. On each device, try cancellation and closing the browser midway, then sign in again. Leave the device enrolled past one token lifetime. Confirm that operations at expiry share a refresh and at most one replay each. Repeat with an interrupted network connection and a revoked grant. Capture the actual provider behavior when rotation succeeds, a refresh response is lost, and an Access policy changes. Confirm logout removes this device's credentials and stops sync. Record the time a pre-existing grant remains valid and whether admin revocation changed it.
+4. Connect Windows and Android to the same test vault. Edit and delete notes on Windows and wait for a correlated durable receipt. Take Windows offline, use an approved staging restart or eviction procedure, and confirm a new instance epoch. On Android, verify the persisted edit and deletion, then write and confirm a new batch. Bring Windows online and compare the final vault contents. Repeat the workflow with the roles reversed.
+5. On each device, edit offline, fully close Obsidian, relaunch offline, unblock the network and verify convergence. Repeat during sleep/resume, Wi-Fi/mobile switching, foreground/background cycling and while an upload is in flight. Verify at most one actual pull and one actual push per device/vault and no growth across repeated cycles. Let a phone disappear during an active collaboration session and time presence expiry on the peer.
+6. On both devices, upload, download and compare an attachment by hash. Create, list, download and restore a snapshot. Run separately with valid Access and an incorrect YAOS token to distinguish the two admissions. In a controlled staging browser, verify owner pages accept legitimate same-origin actions and reject cross-site form mutations.
+7. Import a copy of an existing vault with unconfirmed local work. Run the largest upstream fixtures and a representative vault. Record the largest vector and update and verify end-to-end file counts, checksums, deletion behavior and conflicts. Exercise the documented rollback using the staging copy and verify Access remains active throughout.
+
+## Latency and cost
+
+Run one idle and one active measurement with a single vault, then repeat with three independent active vaults. Use at least a 60-minute interval per run. Use two devices for active editing and record the network and device versions. Perform at least 100 small foreground edits and deletions across each device pair. Record p50 and p95 edit-to-peer visibility and edit-to-durable-receipt latency. The initial healthy-network target for edit-to-peer visibility is p95 ≤ 2 s. Verify the unchanged foreground hold stays within 20 s and a hidden desktop sends immediate reads on at most a 60 s cadence. Record how quickly a resumed device starts reconciliation.
+
+For each run capture Worker requests, DO requests, active duration, billed GB-s, memory, transferred bytes, storage reads/writes, peak concurrent requests and idle waiters after stop. Check cleanup after unload, sign-out, reconnect and mobile backgrounding. Export aggregate Cloudflare metrics without sensitive traces and calculate cost using the account's current plan and allowances. Actual usage and latency are pending.
+
+| Derived baseline | Value |
+| --- | ---: |
+| One device at one unchanged read per 20 s | 180 reads/hour |
+| Same device active 8 h/day for 30 days | 43,200 reads |
+| Same device active 24 h/day for 30 days | 129,600 reads |
+| One 0.128 GB DO active 8 h/day for 30 days | 110,592 GB-s |
+| One 0.128 GB DO active continuously for 30 days | 331,776 GB-s |
+| Three such DOs active continuously for 30 days | 995,328 GB-s |
+
+Devices on the same vault share that object's active duration. These estimates exclude edits, other routes and retries. [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+## Acceptance evidence
+
+| ID | Required verification |
+| --- | --- |
+| A01 | Live edge denial and absence of Worker application invocations. |
+| A02 | Live canonical/alternate hostname, version/preview URL and R2 exposure checks. |
+| A03 | Local Worker admission fixtures and zero downstream accesses when assertion validation fails. |
+| A04 | Local Worker separate-token admission and staging incorrect-YAOS check. |
+| A05 | Live Windows and Android browser login and exact callback. |
+| A06 | Local callback tests and live cancelled/login replay behavior. |
+| A07 | Local concurrent refresh tests and live expiry. |
+| A08 | Local refresh failure tests and live rotation and lost response observations. |
+| A09 | Local generation fencing and live sign-out/revocation. |
+| A10 | Local scoped HTTP redirect test. |
+| A11 | Local Worker request through the real classifier, including invalid shapes. |
+| A12 | Local deletion-only replay and local persistence/restart evidence, then live device/DO restart. |
+| A13 | Local persistence failure injection with no successful receipt. |
+| A14 | Local unrelated commit and pending-candidate tests. |
+| A15 | Local Access provider test with an edit during the previous batch. |
+| A16 | Local captured persistence response and overlapping revision checks. |
+| A17 | Local immutable retry after dropping the committed response. |
+| A18 | Local duplicate replay and unresolved dependency checks. |
+| A19 | Local independent push/read slots and server wake on commit, then staging latency. |
+| A20 | Local waiter-registration race and next exchange convergence. |
+| A21 | Live offline edit and app restart on both devices. |
+| A22 | Local epoch/restart and delayed response checks, then live restart. |
+| A23 | Local room identity and unreadable storage checks. |
+| A24 | Local lifecycle fencing and live device sleep/network tests. |
+| A25 | Local lease expiry and live disappearing mobile device. |
+| A26 | Local Worker route regression and live upload/download/snapshot restoration. |
+| A27 | Largest upstream fixtures and live representative vault measurements. |
+| A28 | Local schema and transport version gates. |
+| A29 | Local import and live one-writer migration with pending data. |
+| A30 | Local fork update manifest contract and fork release check when published. |
+| A31 | Live latency and billing soak. |
+| A32 | Live staged rollback with Access enabled and unchanged storage identities. |
+| A33 | Local mutation filter tests and live owner/browser controls. |

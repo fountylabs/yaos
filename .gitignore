@@ -32,6 +32,7 @@ server/.env
 .wrangler
 server/.partykit
 server/.wrangler
+server/wrangler.staging.toml
 
 # Agent/session artifacts
 session-*.md
@@ -43,6 +44,7 @@ qa-runs/
 # QA harness build output (compiled from .ts by qa/obsidian-harness/esbuild.mjs)
 qa/**/*.js
 qa/**/*.js.map
+qa/obsidian-harness/product-manifest.json
 
 # TypeScript compilation artifacts (compiled .js next to .ts source)
 # Build outputs are not committed; only .ts source is tracked.

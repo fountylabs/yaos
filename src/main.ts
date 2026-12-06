@@ -34,6 +34,8 @@ import {
 	FrontmatterGuardCoordinator,
 } from "./sync/frontmatterGuardCoordinator";
 import { createSocketTicketCache, isTicketEndpointUnsupported } from "./sync/socketTicket";
+import { accessFetch } from "./auth/accessHttp";
+import { importLegacyYaosSettings } from "./migrations/accessSettings";
 import {
 	type DiskIndex,
 	moveIndexEntries,
@@ -390,6 +392,11 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			updateSettings: (mutator, reason) => this.updateSettings(mutator, reason),
 		});
 		await this.loadSettings();
+		this.addCommand({
+			id: "import-original-settings",
+			name: "Import original YAOS settings and local recovery state",
+			callback: () => { void this.importOriginalSettings(); },
+		});
 		this.applyRuntimeSettings("load-settings");
 		this.frontmatterGuardCoordinator = new FrontmatterGuardCoordinator({
 			isFrontmatterGuardEnabled: () => this.settings.frontmatterGuardEnabled,
@@ -643,6 +650,43 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		finishOnload("sync-started");
 	}
 
+	private readonly accessRequestSlots = new Set<"pull" | "push">();
+	private importingOriginalSettings = false;
+
+	private async originalPluginEnabled(): Promise<boolean> {
+		const adapter = this.app.vault.adapter;
+		const path = `${this.app.vault.configDir}/community-plugins.json`;
+		if (!await adapter.exists(path)) return false;
+		const enabled: unknown = JSON.parse(await adapter.read(path));
+		if (!Array.isArray(enabled)) throw new Error("Cannot verify the enabled community plugins.");
+		return enabled.includes("yaos");
+	}
+
+	private async importOriginalSettings(): Promise<void> {
+		if (this.importingOriginalSettings) return;
+		this.importingOriginalSettings = true;
+		try {
+			if (this.vaultSync || this.settings.host || this.settings.token) {
+				new Notice("Use a fresh YAOS Access profile to import original YAOS settings.");
+				return;
+			}
+			if (await this.originalPluginEnabled()) {
+				new Notice("Disable the original YAOS plugin in this vault before importing.");
+				return;
+			}
+			const source = `${this.app.vault.configDir}/plugins/yaos/data.json`;
+			const parsed: unknown = JSON.parse(await this.app.vault.adapter.read(source));
+			const imported = importLegacyYaosSettings(parsed);
+			if (this.vaultSync || this.settings.host || this.settings.token) return;
+			await this.saveData(imported);
+			new Notice("Original YAOS settings imported. Reload YAOS Access, then sign in with Cloudflare Access.");
+		} catch {
+			new Notice("Import could not read a compatible original YAOS profile. The original data is still available.");
+		} finally {
+			this.importingOriginalSettings = false;
+		}
+	}
+
 	private async initSync(reopenAfterTeardown = false): Promise<void> {
 		if (reopenAfterTeardown && !this.teardownLifecycle.reopenAfterTeardown()) {
 			this.log("initSync: lifecycle remains closed; skipping restart");
@@ -677,14 +721,31 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				return;
 			}
 
-			// 1. Create VaultSync (Y.Doc + IndexedDB + provider in parallel)
+			if (this.manifest.id === "yaos-access" && await this.originalPluginEnabled()) {
+				new Notice("Disable the original YAOS plugin in this vault, then reload YAOS Access.");
+				return;
+			}
+			if (abortIfStale("original plugin check")) return;
+			// Capture this runtime's scope before settings can change.
+			const { host, token } = this.settings;
+			let localQaLegacyTransport = false;
+			if (__YAOS_QA_HARNESS_ENABLED__) {
+				try {
+					const url = new URL(host);
+					localQaLegacyTransport = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+				} catch { /* an invalid scope cannot opt into QA transport */ }
+			}
 			this.vaultSync = new VaultSync(this.settings, {
 				traceContext: this.getTraceHttpContext(),
 				trace: (source, msg, details) => this.trace(source, msg, details),
 				onFlightEvent: (event) => this.recordFlightEvent(event as FlightEventInput),
 				onFlightPathEvent: (event) => this.recordFlightPathEvent(event),
 				onServerReceiptStatusChanged: () => this.queueReceiptStatusRefresh(),
-				getSocketTicket: (() => {
+				accessRequest: (path, init) => accessFetch(host, path, token, init),
+				accessSlots: this.accessRequestSlots,
+				localQaLegacyTransport,
+				showPresence: () => this.settings.showRemoteCursors,
+				getSocketTicket: localQaLegacyTransport ? (() => {
 				// Each VaultSync instance gets its own ticket cache.  The cache
 				// is discarded when VaultSync is torn down and recreated.
 				const ticketCache = createSocketTicketCache();
@@ -741,7 +802,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 						throw err;
 					}
 				};
-			})(),
+			})() : undefined,
 			});
 
 			// 2. EditorBindingManager
@@ -1008,6 +1069,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 
 			// Mark schema v3 if room is still at v2 (lazy, no metadata migration).
 			this.vaultSync.markSchemaV3(this.settings.deviceName);
+			this.vaultSync.startAccessTransport(localLoaded);
 
 			// Check for fatal auth error before waiting for provider
 			if (this.vaultSync.fatalAuthError) {
