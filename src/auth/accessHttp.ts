@@ -53,7 +53,7 @@ function resourceUrl(origin: string, path: string, vaultId: string): URL {
 	return url;
 }
 
-async function denial(response: Response, origin: string): Promise<"refresh" | "permission_denied" | "yaos_token_rejected" | "sign_in_required"> {
+async function denial(response: Response, origin: string): Promise<"refresh" | "permission_denied" | "yaos_token_rejected"> {
 	if (response.headers.get("content-type")?.includes("application/json")) {
 		let data: Record<string, unknown> = {};
 		try {
@@ -61,7 +61,7 @@ async function denial(response: Response, origin: string): Promise<"refresh" | "
 		} catch { /* A non-Worker denial can still carry the Access bearer challenge. */ }
 		const code = data.error;
 		if (code === "yaos_token_rejected" || code === "permission_denied") return code;
-		if (code === "access_required") return "sign_in_required";
+		if (response.status === 401 && code === "access_required") return "refresh";
 		if (response.status === 401 && code === "invalid_token" &&
 			data.resource_metadata === `${origin}/.well-known/cloudflare-access-protected-resource/`) return "refresh";
 	}

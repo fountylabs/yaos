@@ -338,7 +338,32 @@ s.test("a second Access bearer challenge fences the rejected grant and permits a
 	}
 });
 
-s.test("policy, Worker assertion, YAOS denial and cross-origin redirects never trigger refresh", async () => {
+s.test("an expired Worker assertion refreshes once and retries the protected request", async () => {
+	const f = fixture();
+	await f.login();
+	const unbind = installAccessHttp(f.auth, () => "app-token");
+	const originalFetch = globalThis.fetch;
+	try {
+		let calls = 0;
+		globalThis.fetch = async (_request, init) => {
+			calls++;
+			if (calls === 1) return json({ error: "access_required" }, 401);
+			assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer oauth:refreshed");
+			return json({ ok: true });
+		};
+		f.api.exchange = async () => tokens("oauth:refreshed", "oauth:rotated");
+		const response = await accessFetch(profile.resource, resourcePath, "app-token");
+		assert.equal(response.status, 200);
+		assert.equal(calls, 2);
+		assert.equal(f.auth.state, "signed_in");
+	} finally {
+		globalThis.fetch = originalFetch;
+		unbind();
+		f.auth.dispose();
+	}
+});
+
+s.test("policy, YAOS denial and cross-origin redirects never trigger refresh", async () => {
 	const f = fixture();
 	await f.login();
 	const unbind = installAccessHttp(f.auth, () => "app-token");
@@ -346,7 +371,6 @@ s.test("policy, Worker assertion, YAOS denial and cross-origin redirects never t
 	try {
 		const scenarios: Array<[Response, AccessError["code"]]> = [
 			[json({ error: "permission_denied" }, 403), "permission_denied"],
-			[json({ error: "access_required" }, 401), "sign_in_required"],
 			[json({ error: "yaos_token_rejected" }, 401), "yaos_token_rejected"],
 			[new Response(null, { status: 302, headers: { Location: "https://elsewhere.example.com/" } }), "invalid_response"],
 			[new Response("login", { headers: { "Content-Type": "text/html" } }), "invalid_response"],
