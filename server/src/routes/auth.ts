@@ -296,7 +296,7 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 	if (!body || typeof body.token !== "string" || body.token.trim().length < 32) {
 		return json({ error: accessMode ? "invalid_request" : "invalid token" }, 400);
 	}
-	if (body.vaultId !== undefined && (typeof body.vaultId !== "string" || body.vaultId.trim().length < 8)) {
+	if (body.vaultId !== undefined && (typeof body.vaultId !== "string" || (!allowedRooms && body.vaultId.trim().length < 8))) {
 		return json({ error: accessMode ? "invalid_request" : "invalid vaultId" }, 400);
 	}
 

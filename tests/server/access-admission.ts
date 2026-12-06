@@ -165,11 +165,12 @@ s.test("same-origin claim and native capability requests reach only their intend
 		method: "POST",
 		headers: { "Cf-Access-Jwt-Assertion": jwt, Cookie: "CF_Authorization=access", "Content-Type": "application/json",
 			"X-YAOS-CSRF": "1", Origin: origin },
-		body: JSON.stringify({ token: "a".repeat(32), vaultId: "test-room" }),
+		body: JSON.stringify({ token: "a".repeat(32), vaultId: "room" }),
 	}), env);
 	assert.equal(browser.status, 200);
 	const claimed: { obsidianUrl: string } = await browser.json();
 	assert.match(claimed.obsidianUrl, /^obsidian:\/\/yaos-access\?/);
+	assert.equal(new URL(claimed.obsidianUrl).searchParams.get("vaultId"), "room");
 	assert.deepEqual(calls, ["/__yaos/config", "/__yaos/claim", "/__yaos/config"]);
 	const headers = { "Cf-Access-Jwt-Assertion": jwt, Authorization: "Bearer opaque", Origin: "app://obsidian.md", "X-YAOS-Token": shared };
 	const capability = await worker.fetch(new Request(origin + "/api/capabilities", { headers }), { ...env, SYNC_TOKEN: shared });
