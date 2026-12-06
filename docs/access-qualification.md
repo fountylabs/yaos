@@ -2,15 +2,26 @@
 
 ## Release status
 
-Real Cloudflare Managed OAuth, Windows, Android, production cutover and the deployed soak are pending. The first release requires Windows and Android qualification. Record test versions and live outcomes in the matrix before publication.
+The packaged Obsidian client passed local qualification on Windows and Android. Both devices used a local OAuth fixture and the production Worker under Wrangler. Hosted Cloudflare Managed OAuth, edge policy and CORS, production cutover and the deployed latency and billing soak are pending. Record those live outcomes in the matrix before publication.
 
 ## Local evidence
 
 The reviewed base was `154e87dd3252de759525957863cbbdbcb5352e02`. The integrated test run passed 102 regression suites and the loopback Worker integration suite, including blob and snapshot round trips in legacy test mode. The mock OAuth suite covered callback binding, expiry, rotation, denial, redirects and generation fencing. The focused Worker suites covered Access assertion and separate credential checks, persistence failures, deletion-only replay, restart, presence expiry and long-poll races. A separate local Workers-runtime smoke test exercised the private Durable Object binding and SQLite receipt/reload with a fixture JWKS.
 
-The plugin and Worker typechecks, production build and guards, both Wrangler dry runs, and server package update/revert smoke passed. The Worker dry runs used Wrangler 4.69.0. Hosted Access responses, effective token/grant lifetimes, Windows/Android callback routing and the production storage migration still require live evidence.
+The plugin and Worker typechecks, production build and guards, both Wrangler dry runs, and server package update/revert smoke passed. The Worker dry runs used Wrangler 4.69.0. Hosted Access responses, effective token and grant lifetimes, and the production storage migration still require live evidence.
 
-Run `npm run test:integration:access` from the repository root after installing the root and server dependencies. The suite runs the Access-mode Worker under Wrangler 4.69.0 with two production HTTP provider instances, isolated local SQLite and R2, and a fixture Access issuer. It checks the separate credentials and Worker CORS, commits an edit and a deletion with an unchanged Yjs state vector, and verifies that the room identity and state survive a new Worker epoch. It also checks simulated mobile suspend and resume, an authenticated attachment round trip, and snapshot creation and download. The fixture supplies the public key used by the Worker's normal assertion verification. Hosted Access policy, provider CORS and native Obsidian lifecycle still require separate evidence.
+Run `npm run test:integration:access` from the repository root after installing the root and server dependencies. The suite runs the Access-mode Worker under Wrangler 4.69.0 with two production HTTP provider instances, isolated local SQLite and R2, and a fixture Access issuer. It checks the separate credentials and Worker CORS, commits an edit and a deletion with an unchanged Yjs state vector, and verifies that the room identity and state survive a new Worker epoch. It also checks simulated mobile suspend and resume, an authenticated attachment round trip, and snapshot creation and download. The fixture supplies the public key used by the Worker's normal assertion verification.
+
+### Packaged client on Windows and Android
+
+The installable YAOS Access 2.2.0 package at `b51c86ee6370568f2a0926a2f534183626e7404f` was tested in official Obsidian 1.15.1. A local HTTPS fixture emulated the Access edge and OAuth issuer, verified PKCE, issued signed fixture assertions, and forwarded authenticated requests to the real Access-mode Worker. Both clients used the same isolated vault, and the test matched edit receipts to persisted Yjs state in Wrangler's Durable Object SQLite.
+
+| Client | Local device evidence |
+| --- | --- |
+| Android 14 (API 34, x86_64 emulator), Obsidian 1.15.1 build 404, System WebView 113 | The saved profile exposed sign-in on cold launch. Chrome returned through the exact Obsidian callback, and a later cold reopen refreshed the saved grant. The final build showed Connected, then Offline with networking cut, then Connected on resume. An edit after resume received a durable receipt at revision 40. |
+| Windows 11 Enterprise Evaluation 26H2 (build 26300.9457, x64 KVM guest), Obsidian 1.15.1 | Edge returned through the exact Obsidian callback and the client showed Connected. Windows read the Android edit and committed its own edit at revision 47, which appeared in the Android editor and vault file. After a cold reopen, the Windows client showed the edit and refreshed the saved grant without another browser approval. |
+
+The Android OAuth and cold-reopen checks were first verified at `045435a0`. The final build changed the settings status display and reran Android suspend, resume and durable sync. Device-specific Cloudflare policy behavior, token renewal with the hosted provider, Wi-Fi/cellular switching, and snapshot restoration remain in the live procedure.
 
 ## Live procedure
 
