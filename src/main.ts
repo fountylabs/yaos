@@ -1884,6 +1884,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	}
 
 	private updateStatusBar(_coarseState: SyncStatus): void {
+		this.accessSettingsTab?.refreshSyncStatus();
 		if (!this.statusBarEl) return;
 		const connectionState = this.connectionController?.getState();
 		const transferStatus = this.getBlobSync()?.transferStatus;

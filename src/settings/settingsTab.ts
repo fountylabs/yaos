@@ -3,6 +3,7 @@ import {
 	Notice,
 	Plugin,
 	PluginSettingTab,
+	type Setting,
 	type SettingDefinition,
 	type SettingDefinitionItem,
 } from "obsidian";
@@ -120,6 +121,8 @@ function isExternalEditPolicy(value: string): value is ExternalEditPolicy {
 }
 
 export class VaultSyncSettingTab extends PluginSettingTab {
+	private syncStatusRow: Setting | undefined;
+
 	constructor(
 		app: App,
 		plugin: Plugin,
@@ -128,11 +131,14 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 		super(app, plugin);
 	}
 
+	refreshSyncStatus(): void {
+		this.syncStatusRow?.setDesc(this.host.getSettingsStatusSummary().label);
+	}
+
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		const setupIncomplete = !this.host.settings.host || !this.host.settings.token;
 		const attachmentsAvailable = this.host.serverSupportsAttachments;
 		const attachmentCapKB = attachmentSizeCapKB(this.host.serverMaxBlobUploadBytes);
-		const syncStatus = this.host.getSettingsStatusSummary();
 		const updateState = this.host.getUpdateState();
 		const definitions: SettingDefinitionItem[] = [];
 		const access = this.host.getAccessState?.() ?? "not_configured";
@@ -176,7 +182,16 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			});
 		} else {
 			const statusItems: SettingDefinition[] = [
-				{ name: "Status", desc: syncStatus.label },
+				{
+					name: "Status",
+					render: (row) => {
+						this.syncStatusRow = row;
+						this.refreshSyncStatus();
+						return () => {
+							if (this.syncStatusRow === row) this.syncStatusRow = undefined;
+						};
+					},
+				},
 				{ name: "Server", desc: this.host.settings.host },
 				{ name: "Vault", desc: shortenMiddle(this.host.settings.vaultId || "Not set") },
 				{ name: "This device", desc: this.host.settings.deviceName || "Unnamed" },
