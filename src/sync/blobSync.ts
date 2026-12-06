@@ -508,8 +508,10 @@ export class BlobSyncManager {
 	}
 
 	private canMaterialize(path: string): boolean {
-		return isRemotePathAllowed(path, this.getExcludePatterns(), this.app.vault.configDir)
-			&& !path.toLowerCase().endsWith(".md")
+		const patterns = this.getExcludePatterns();
+		const configDir = this.app.vault.configDir;
+		return isRemotePathAllowed(path, patterns, configDir)
+			&& isBlobSyncable(path, [], configDir)
 			&& !isBlobConflictArtifactPath(path)
 			&& !this.localOnlyBlobConflictPaths.has(path);
 	}

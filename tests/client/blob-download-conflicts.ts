@@ -250,6 +250,18 @@ s.section("Test 2: unchanged existing attachment can be overwritten");
 	);
 }
 
+s.section("Uppercase .MD attachments can be downloaded and deleted");
+{
+	const { manager, files, fileManager } = makeHarness();
+	const path = "Attachment.MD";
+	const data = bytes("attachment contents");
+	await runDownload(manager, path, data);
+	s.check(files.has(path), "uppercase .MD attachment materializes");
+	fileManager.trashFile = async (file) => { files.delete(file.path); };
+	await manager["handleRemoteDelete"](path, manager["hashCache"][path]?.hash);
+	s.check(!files.has(path), "uppercase .MD attachment is removed by remote delete");
+}
+
 s.section("Test 3: create race mismatch is quarantined instead of overwritten");
 {
 	const { vault, manager, files, put, traces } = makeHarness();
