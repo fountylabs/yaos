@@ -607,14 +607,14 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			this.log(`Generated vault ID: ${this.settings.vaultId}`);
 		}
 
-		this.accessSettingsTab = new VaultSyncSettingTab(this.app, this, this);
-		this.addSettingTab(this.accessSettingsTab);
 		this.configureAccess();
 		try {
 			await this.accessAuth.initialize();
 		} catch (error) {
 			this.showAccessError(error);
 		}
+		this.accessSettingsTab = new VaultSyncSettingTab(this.app, this, this);
+		this.addSettingTab(this.accessSettingsTab);
 
 		this.statusBarEl = this.addStatusBarItem();
 		this.updateStatusBar("disconnected");
