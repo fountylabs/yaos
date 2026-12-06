@@ -143,6 +143,7 @@ try {
 		Origin: webviewOrigin, "Access-Control-Request-Method": "POST",
 		"Access-Control-Request-Headers": "authorization,x-yaos-token,content-type",
 	} });
+	assert.equal(preflight.status, 401, "Unauthenticated preflight is handled by the Access edge in deployment");
 	assert.equal(preflight.headers.get("Access-Control-Allow-Origin"), webviewOrigin);
 	console.log("PASS Worker admission, separate YAOS credential, session summary and Worker CORS");
 
