@@ -1,6 +1,7 @@
 import { type App, Notice } from "obsidian";
 import type { VaultSyncSettings } from "../settings";
 import { ConfirmModal } from "../ui/ConfirmModal";
+import { httpsOrigin } from "../auth/accessProvider";
 
 interface SetupLinkControllerDeps {
 	app: App;
@@ -10,20 +11,24 @@ interface SetupLinkControllerDeps {
 		mutator: (settings: VaultSyncSettings) => void,
 		reason?: string,
 	): Promise<void>;
-	refreshServerCapabilities(reason?: string): Promise<void>;
-	hasSyncRuntime(): boolean;
-	initSync(): void;
 }
 
 export class SetupLinkController {
 	constructor(private readonly deps: SetupLinkControllerDeps) {}
 
 	async handleSetupLink(params: Record<string, string>): Promise<void> {
-		const host = typeof params.host === "string" ? params.host.trim() : "";
+		const rawHost = typeof params.host === "string" ? params.host.trim() : "";
+		let host: string;
+		try {
+			host = httpsOrigin(rawHost);
+		} catch {
+			new Notice("Setup link needs a canonical HTTPS server origin.");
+			return;
+		}
 		const token = typeof params.token === "string" ? params.token.trim() : "";
 		const incomingVaultId = typeof params.vaultId === "string" ? params.vaultId.trim() : "";
-		if (!host || !token) {
-			new Notice("Setup link is missing a host or token.");
+		if (!token) {
+			new Notice("Setup link is missing the shared YAOS token.");
 			return;
 		}
 		if (!incomingVaultId) {
@@ -52,22 +57,16 @@ export class SetupLinkController {
 			}
 		}
 
-		await this.deps.updateSettings((settings) => {
-			settings.host = host.replace(/\/$/, "");
-			settings.token = token;
-			if (incomingVaultId) {
-				settings.vaultId = incomingVaultId;
-			}
-		}, "setup-link");
-		await this.deps.refreshServerCapabilities();
-		new Notice("Server linked. Starting sync...", 6000);
-
-		if (!this.deps.hasSyncRuntime()) {
-			this.deps.initSync();
-			return;
+		try {
+			await this.deps.updateSettings((settings) => {
+				settings.host = host;
+				settings.token = token;
+				if (incomingVaultId) settings.vaultId = incomingVaultId;
+			}, "setup-link");
+			new Notice("Setup saved. Review the Access issuer and sign in from YAOS Access settings.", 8000);
+		} catch {
+			new Notice("Could not save setup details. Open YAOS Access settings to verify the connection.", 8000);
 		}
-
-		new Notice("Settings saved. Reload the plugin to reconnect with the new server.", 8000);
 	}
 
 	private async confirmVaultIdSwitch(

@@ -13,8 +13,8 @@ import * as Y from "yjs";
 import { gunzipSync } from "fflate";
 import type { VaultSyncSettings } from "../settings";
 import type { BlobRef } from "../types";
-import { appendTraceParams, type TraceHttpContext } from "../observability/traceContext";
-import { obsidianRequest } from "../utils/http";
+import { appendTracePath, type TraceHttpContext } from "../observability/traceContext";
+import { scopedHttp } from "../utils/http";
 import { yTextToString } from "../utils/format";
 import { ORIGIN_RESTORE } from "./origins";
 import {
@@ -174,9 +174,8 @@ function collectActiveMarkdownPaths(doc: Y.Doc): Map<string, string> {
 /**
  * Build the base URL for server HTTP endpoints.
  */
-function baseUrl(settings: VaultSyncSettings): string {
-	const host = settings.host.replace(/\/$/, "");
-	return `${host}/vault/${encodeURIComponent(settings.vaultId)}`;
+function basePath(settings: VaultSyncSettings): string {
+	return `/vault/${encodeURIComponent(settings.vaultId)}`;
 }
 
 async function serverPost(
@@ -185,25 +184,18 @@ async function serverPost(
 	body?: Record<string, unknown>,
 	trace?: TraceHttpContext,
 ): Promise<unknown> {
-	const url = appendTraceParams(
-		`${baseUrl(settings)}/${endpoint}`,
+	const path = appendTracePath(
+		`${basePath(settings)}/${endpoint}`,
 		trace,
 	);
-	const res = await obsidianRequest({
-		url,
+	return await scopedHttp(settings.host, path, settings.token.trim(), {
 		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Authorization: `Bearer ${settings.token}`,
-		},
+		headers: { "Content-Type": "application/json" },
 		body: body ? JSON.stringify(body) : "{}",
-		contentType: "application/json",
+	}, async (response) => {
+		if (!response.ok) throw new Error(`Snapshot request failed (${response.status})`);
+		return await response.json() as unknown;
 	});
-	if (res.status < 200 || res.status >= 300) {
-		const text = res.text;
-		throw new Error(`Server ${endpoint} failed (${res.status}): ${text}`);
-	}
-	return res.json;
 }
 
 async function serverGet(
@@ -211,22 +203,14 @@ async function serverGet(
 	endpoint: string,
 	trace?: TraceHttpContext,
 ): Promise<unknown> {
-	const url = appendTraceParams(
-		`${baseUrl(settings)}/${endpoint}`,
+	const path = appendTracePath(
+		`${basePath(settings)}/${endpoint}`,
 		trace,
 	);
-	const res = await obsidianRequest({
-		url,
-		method: "GET",
-		headers: {
-			Authorization: `Bearer ${settings.token}`,
-		},
+	return await scopedHttp(settings.host, path, settings.token.trim(), {}, async (response) => {
+		if (!response.ok) throw new Error(`Snapshot request failed (${response.status})`);
+		return await response.json() as unknown;
 	});
-	if (res.status < 200 || res.status >= 300) {
-		const text = res.text;
-		throw new Error(`Server ${endpoint} failed (${res.status}): ${text}`);
-	}
-	return res.json;
 }
 
 // -------------------------------------------------------------------
@@ -377,22 +361,15 @@ export async function downloadSnapshot(
 	snapshot: SnapshotIndex,
 	trace?: TraceHttpContext,
 ): Promise<Y.Doc> {
-	const url = appendTraceParams(
-		`${baseUrl(settings)}/snapshots/${encodeURIComponent(snapshot.snapshotId)}`,
+	const path = appendTracePath(
+		`${basePath(settings)}/snapshots/${encodeURIComponent(snapshot.snapshotId)}`,
 		trace,
 	);
-	const res = await obsidianRequest({
-		url,
-		method: "GET",
-		headers: {
-			Authorization: `Bearer ${settings.token}`,
-		},
-	});
-	if (res.status !== 200) {
-		throw new Error(`Snapshot download failed (${res.status})`);
-	}
-
-	const compressed = new Uint8Array(res.arrayBuffer);
+	const bytes = await scopedHttp(settings.host, path, settings.token.trim(), {}, async (response) => {
+		if (!response.ok) throw new Error(`Snapshot download failed (${response.status})`);
+		return await response.arrayBuffer();
+	}, 10 * 60_000);
+	const compressed = new Uint8Array(bytes);
 
 	// Decompress
 	const rawUpdate = gunzipSync(compressed);
@@ -650,4 +627,3 @@ export function restoreFromSnapshot(
 
 	return result;
 }
-

@@ -42,7 +42,7 @@ export class PairDeviceModal extends Modal {
 			});
 		}
 		contentEl.createEl("p", {
-			text: "Treat this QR code and these links like a password: they contain the shared server token, which grants access to all vaults on this server.",
+			text: "Keep the QR code and setup links private because they contain the shared YAOS token. Each device signs in to Cloudflare Access separately.",
 			cls: "yaos-modal-copy",
 		});
 

@@ -18,8 +18,13 @@ export function attachmentSizeCapKB(serverMaxBlobUploadBytes?: number | null): n
 export interface VaultSyncSettings {
 	/** Cloudflare Worker host, e.g. "https://sync.yourdomain.com" */
 	host: string;
-	/** Shared secret token for auth. */
+	/** Shared YAOS secret, resolved at runtime from Obsidian SecretStorage. */
 	token: string;
+	tokenSecretId?: string;
+	/** Approved Managed OAuth issuer origin, e.g. https://team.cloudflareaccess.com. */
+	accessIssuer: string;
+	/** Optional pre-registered public OAuth client ID. */
+	accessClientId: string;
 	/** Unique vault identifier. Generated randomly if empty on first load. */
 	vaultId: string;
 	/** Human-readable device name shown in awareness/cursors. */
@@ -63,6 +68,8 @@ export interface VaultSyncSettings {
 export const DEFAULT_SETTINGS: VaultSyncSettings = {
 	host: "",
 	token: "",
+	accessIssuer: "",
+	accessClientId: "",
 	vaultId: "",
 	deviceName: "",
 	debug: false,
@@ -73,7 +80,6 @@ export const DEFAULT_SETTINGS: VaultSyncSettings = {
 	enableAttachmentSync: true,
 	attachmentSyncExplicitlyConfigured: false,
 	maxAttachmentSizeKB: MAX_ATTACHMENT_SIZE_KB,
-	// requestUrl cannot be hard-aborted; default to 1 to avoid stacked zombie transfers.
 	attachmentConcurrency: 1,
 	showRemoteCursors: true,
 	updateRepoUrl: "",
@@ -114,6 +120,14 @@ export function readVaultSyncSettings(
 		data as Partial<VaultSyncSettings>,
 	);
 	let migrated = false;
+	if (typeof settings.accessIssuer !== "string") {
+		settings.accessIssuer = "";
+		migrated = true;
+	}
+	if (typeof settings.accessClientId !== "string") {
+		settings.accessClientId = "";
+		migrated = true;
+	}
 	if (typeof data?.attachmentSyncExplicitlyConfigured !== "boolean") {
 		settings.attachmentSyncExplicitlyConfigured = data?.enableAttachmentSync === true;
 		if (data?.enableAttachmentSync !== true) {
