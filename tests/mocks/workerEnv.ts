@@ -379,6 +379,7 @@ function unexpectedNamespace(binding: "YAOS_SYNC" | "YAOS_CONFIG"): string {
  */
 export function makeEnv(overrides: Partial<Env> = {}): Env {
 	return {
+		YAOS_AUTH_MODE: "legacy-yaos",
 		YAOS_SYNC: makeTrapNamespace(unexpectedNamespace("YAOS_SYNC")),
 		YAOS_CONFIG: makeTrapNamespace(unexpectedNamespace("YAOS_CONFIG")),
 		...overrides,

@@ -1,4 +1,4 @@
-const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
+const CORS_ALLOW_HEADERS = "Authorization, Content-Type, X-YAOS-Token";
 const CORS_ALLOW_METHODS = "GET, POST, PUT, OPTIONS";
 const CORS_EXPOSE_HEADERS = "X-YAOS-Snapshot-Day";
 
@@ -12,9 +12,10 @@ export function json(body: unknown, status = 200): Response {
 	});
 }
 
-export function withCors(response: Response): Response {
+export function withCors(response: Response, allowedOrigin = "*"): Response {
 	const headers = new Headers(response.headers);
-	headers.set("Access-Control-Allow-Origin", "*");
+	headers.set("Access-Control-Allow-Origin", allowedOrigin);
+	if (allowedOrigin !== "*") headers.append("Vary", "Origin");
 	headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
 	headers.set("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
 	headers.set("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);

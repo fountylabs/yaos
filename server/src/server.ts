@@ -35,6 +35,9 @@ import {
 } from "./persistenceCoordinator";
 import type { LoadedDocState } from "./sqlDocStore";
 import type { Env } from "./routes/types";
+import { ACCESS_AUTH_MODE, LEGACY_AUTH_MODE } from "./routes/access";
+import { INTERNAL_EXCHANGE_PATH } from "./routes/exchange";
+import { AccessExchangeRoom } from "./accessExchangeRoom";
 
 const MAX_DEBUG_TRACE_EVENTS = 200;
 const JOURNAL_COMPACT_MAX_ENTRIES = 50;
@@ -114,6 +117,8 @@ export class VaultSyncServer extends YServer<Env> {
 	private roomIdHint: string | null = null;
 	private sqlDocStore: SqlDocStore | null = null;
 	private persistence: PersistenceCoordinator | null = null;
+	private exchangeRoom?: AccessExchangeRoom;
+	private exchangeIdentity?: Promise<string>;
 	private snapshotMaybeChain: Promise<void> = Promise.resolve();
 	private roomMeta: RoomMeta | null = null;
 	private readonly traceRateLimiter = new TraceRateLimiter();
@@ -202,6 +207,10 @@ export class VaultSyncServer extends YServer<Env> {
 	 */
 
 	async onConnect(connection: Connection, ctx: ConnectionContext): Promise<void> {
+		if (this.env.YAOS_AUTH_MODE !== LEGACY_AUTH_MODE) {
+			connection.close(1008, "update_required");
+			return;
+		}
 		await super.onConnect(connection, ctx);
 		this.recordSvEchoResult(trySendSvEcho(connection, this.document, "baseline", this.svEchoDurability()));
 	}
@@ -245,6 +254,10 @@ export class VaultSyncServer extends YServer<Env> {
 	}
 
 	handleMessage(connection: Connection, message: WSMessage): void {
+		if (this.env.YAOS_AUTH_MODE !== LEGACY_AUTH_MODE) {
+			connection.close(1008, "update_required");
+			return;
+		}
 		const shouldEcho = isUpdateBearingSyncMessage(message);
 		this.ensureDocUpdateWatcher();
 		const svBefore = shouldEcho ? Y.encodeStateVector(this.document) : null;
@@ -285,9 +298,15 @@ export class VaultSyncServer extends YServer<Env> {
 	}
 
 	async fetch(request: Request): Promise<Response> {
+		const url = new URL(request.url);
+		if (url.origin === "https://internal" && url.pathname === INTERNAL_EXCHANGE_PATH && request.method === "POST") {
+			return await this.fetchAccessExchange(request);
+		}
+		if (this.env.YAOS_AUTH_MODE !== LEGACY_AUTH_MODE && request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+			return json({ error: "update_required" }, 409);
+		}
 		this.captureRoomIdHint(request);
 
-		const url = new URL(request.url);
 		if (request.method === "GET" && url.pathname === "/__yaos/meta") {
 			return json({
 				roomId: this.getRoomId(),
@@ -396,6 +415,58 @@ export class VaultSyncServer extends YServer<Env> {
 
 		await this.ensureDocumentLoaded();
 		return super.fetch(request);
+	}
+
+	private async fetchAccessExchange(request: Request): Promise<Response> {
+		if (this.env.YAOS_AUTH_MODE !== ACCESS_AUTH_MODE) return json({ error: "update_required" }, 409);
+		let scope: unknown;
+		try {
+			scope = JSON.parse(decodeURIComponent(request.headers.get("X-YAOS-Internal-Access") ?? ""));
+		} catch {
+			return json({ error: "access_required" }, 401);
+		}
+		if (!Array.isArray(scope)) return json({ error: "access_required" }, 401);
+		const [subject, expiresAt, vaultId]: unknown[] = scope;
+		if (typeof subject !== "string" || !subject || typeof expiresAt !== "number" || !Number.isFinite(expiresAt) ||
+			expiresAt <= Date.now() || typeof vaultId !== "string" || !vaultId) {
+			return json({ error: "access_required" }, 401);
+		}
+		this.roomIdHint ??= vaultId;
+		if (!this.exchangeRoom) {
+			// Previously hibernating legacy connections may survive deployment.
+			for (const socket of this.ctx.getWebSockets()) socket.close(1008, "update_required");
+			this.exchangeRoom = new AccessExchangeRoom(
+				this.document,
+				this.getPersistenceCoordinator(),
+				() => this.getExchangeIdentity(),
+				() => this.currentSchemaVersion(),
+			);
+		}
+		const response = await this.exchangeRoom.fetch(request, subject, expiresAt);
+		if (response.ok) await this.syncRoomMetaFromDocument();
+		return response;
+	}
+
+	private getExchangeIdentity(): Promise<string> {
+		this.exchangeIdentity ??= (async () => {
+			await this.ensureDocumentLoaded();
+			const key = "accessRoomIdentity";
+			const stored = await this.ctx.storage.get<unknown>(key);
+			if (stored !== undefined) {
+				if (typeof stored !== "string" || !/^[0-9a-f-]{36}$/.test(stored)) {
+					throw new Error("Invalid stored room identity");
+				}
+				return stored;
+			}
+			const identity = crypto.randomUUID();
+			await this.ctx.storage.put(key, identity);
+			await this.ctx.storage.sync();
+			return identity;
+		})().catch((error: unknown) => {
+			this.exchangeIdentity = undefined;
+			throw error;
+		});
+		return this.exchangeIdentity;
 	}
 
 	/**
