@@ -99,6 +99,8 @@ import { AccessAuth, type AccessState } from "./auth/accessAuth";
 import { AccessError, accessFetch, installAccessHttp } from "./auth/accessHttp";
 import { ACCESS_CALLBACK_ACTION, httpsOrigin } from "./auth/accessProvider";
 import { obsidianSecretStore } from "./auth/secretStore";
+import { fetchServerCapabilities } from "./sync/serverCapabilities";
+import { scopedHttp } from "./utils/http";
 
 // Build-time constant injected by esbuild.
 //   production build (main.js):          define __YAOS_QA_HARNESS_ENABLED__ = false
@@ -408,6 +410,11 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			name: "Import original YAOS settings and local recovery state",
 			callback: () => { void this.importOriginalSettings(); },
 		});
+		this.addCommand({
+			id: "check-access-sync",
+			name: "Check Cloudflare Access and sync health",
+			callback: () => { void this.checkAccessSync(); },
+		});
 		this.accessAuth = new AccessAuth({
 			secrets: obsidianSecretStore(this.app.secretStorage),
 			openBrowser: (url) => { window.open(url, "_blank", "noopener,noreferrer"); },
@@ -687,7 +694,8 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			const parsed: unknown = JSON.parse(await this.app.vault.adapter.read(source));
 			const imported = importLegacyYaosSettings(parsed);
 			if (this.vaultSync || this.settings.host || this.settings.token) return;
-			await this.saveData(imported);
+			obsidianSecretStore(this.app.secretStorage).set(YAOS_TOKEN_SECRET_ID, imported.token);
+			await this.saveData({ ...imported, token: "", tokenSecretId: YAOS_TOKEN_SECRET_ID });
 			new Notice("Original YAOS settings imported. Reload YAOS Access, then sign in with Cloudflare Access.");
 		} catch {
 			new Notice("Import could not read a compatible original YAOS profile. The original data is still available.");
@@ -2261,6 +2269,44 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	private showAccessError(error: unknown): void {
 		if (error instanceof AccessError && error.code === "stale_session") return;
 		new Notice(error instanceof AccessError ? error.message : "Cloudflare Access sign-in could not be completed.", 8000);
+	}
+
+	private async checkAccessSync(): Promise<void> {
+		const { host, token, vaultId } = this.settings;
+		const generation = this.accessSettingsGeneration;
+		const current = () => generation === this.accessSettingsGeneration;
+		let accepted = false;
+		try {
+			const capabilities = await fetchServerCapabilities(host, token.trim());
+			if (!current()) return;
+			accepted = true;
+			if (capabilities.authMode !== "access-plus-yaos" || capabilities.httpSync?.protocolVersion !== 1 ||
+				capabilities.schemaVersion !== SCHEMA_VERSION) {
+				new Notice("Cloudflare Access and YAOS token accepted. The server sync protocol is incompatible.", 8000);
+				return;
+			}
+			const health = await scopedHttp(host, `/vault/${encodeURIComponent(vaultId)}/debug/recent`, token.trim(), {}, async (response) => {
+				if (!response.ok) return null;
+				const data: { documentLoaded?: boolean; storage?: { loadFailure?: unknown }; persistence?: { status?: string } } = await response.json();
+				if (data.storage?.loadFailure || data.persistence?.status === "degraded") return "degraded";
+				return data.documentLoaded && data.persistence?.status === "healthy" ? "healthy" : "not loaded";
+			});
+			if (!current()) return;
+			const transport = this.vaultSync?.connected ? "connected" :
+				this.vaultSync?.connecting ? "connecting" : "disconnected";
+			new Notice(`Cloudflare Access and YAOS token accepted. HTTP sync is compatible. Room storage is ${health ?? "unavailable"}. Sync is ${transport}.`, 8000);
+		} catch (error) {
+			if (!current()) return;
+			if (error instanceof AccessError && error.code === "yaos_token_rejected") {
+				new Notice("Cloudflare Access accepted. The server refused the YAOS sync token.", 8000);
+			} else if (accepted) {
+				new Notice("Cloudflare Access and YAOS token accepted. The room health check could not finish.", 8000);
+			} else if (error instanceof AccessError) {
+				this.showAccessError(error);
+			} else {
+				new Notice("The sync server did not return capabilities.", 8000);
+			}
+		}
 	}
 
 	async beginAccessSignIn(): Promise<void> {

@@ -2,7 +2,13 @@
 
 ## Release status
 
-Real Cloudflare Managed OAuth, Windows, Android, production cutover and the deployed soak are pending. Local Worker and mock-provider tests exercise specific boundaries. Record test versions and outcomes in the matrix before publication.
+Real Cloudflare Managed OAuth, Windows, Android, production cutover and the deployed soak are pending. The first release requires Windows and Android qualification. Record test versions and live outcomes in the matrix before publication.
+
+## Local evidence
+
+The reviewed base was `154e87dd3252de759525957863cbbdbcb5352e02`. The integrated test run passed 102 regression suites and the loopback Worker integration suite, including blob and snapshot round trips in legacy test mode. The mock OAuth suite covered callback binding, expiry, rotation, denial, redirects and generation fencing. The focused Worker suites covered Access assertion and separate credential checks, persistence failures, deletion-only replay, restart, presence expiry and long-poll races. A separate local Workers-runtime smoke test exercised the private Durable Object binding and SQLite receipt/reload with a fixture JWKS.
+
+The plugin and Worker typechecks, production build and guards, both Wrangler dry runs, and server package update/revert smoke passed. The Worker dry runs used Wrangler 4.69.0. Hosted Access responses, effective token/grant lifetimes, Windows/Android callback routing and the production storage migration still require live evidence.
 
 ## Live procedure
 

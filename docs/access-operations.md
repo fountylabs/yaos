@@ -9,6 +9,8 @@
 5. Check the Access challenge and resource metadata before starting Obsidian. The advertised resource must match the canonical HTTPS origin. Confirm the team issuer and discovered authorization, token and registration endpoints against the team domain. Record the provider's effective token lifetime from `expires_in` and its configured grant duration without saving credential values. See [the qualification runbook](access-qualification.md) for the device and durability checks.
 6. In an owner browser session, open the canonical hostname and claim the staging server. Existing production deployments can keep their original claim and token. Test a non-owner member separately. Use the generated setup link in the intended staging vault, then sign in from Obsidian.
 
+Run **Check Cloudflare Access and sync health** from the Obsidian command palette to verify admission, protocol compatibility, the room's current persistence health and transport state. Confirm a durable receipt separately after an edit.
+
 ### CORS
 
 Capture the actual `Origin` values sent by the supported Windows and Android Obsidian builds. Allow those exact origins in the Access application's CORS configuration and mirror them in `YAOS_CORS_ORIGINS`. Configure Access to answer its own preflight at the edge. Allow the routes' methods and the request headers needed by Obsidian, including `Authorization`, `X-YAOS-Token`, `Content-Type` and `Accept`. Confirm the edge and Worker expose `WWW-Authenticate` where the request is cross-origin. Verify the same rules at the discovered OAuth endpoints. Leave credentialed CORS and preflight bypass disabled. Owner browser forms use the canonical origin and the Worker-provided form token.
