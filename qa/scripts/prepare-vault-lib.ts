@@ -35,7 +35,7 @@ export const DEFAULT_PREPARE_VAULT_PATHS: PrepareVaultPaths = {
 	harnessBuild: join(REPO_ROOT, "qa", "obsidian-harness", "main.js"),
 	harnessManifest: join(REPO_ROOT, "qa", "obsidian-harness", "manifest.json"),
 	yaosBuild: join(REPO_ROOT, "qa", "obsidian-harness", "product-main.js"),
-	yaosManifest: join(REPO_ROOT, "manifest.json"),
+	yaosManifest: join(REPO_ROOT, "qa", "obsidian-harness", "product-manifest.json"),
 	pluginLock: join(REPO_ROOT, "qa", "plugin-lock.json"),
 	blankWorkspace: join(REPO_ROOT, "qa", "scripts", "blank-workspace.json"),
 };
@@ -216,7 +216,7 @@ async function preflightInputs(paths: PrepareVaultPaths, preset: string): Promis
 }> {
 	await Promise.all([
 		assertRegularFile(paths.yaosBuild, "QA-enabled YAOS build (run npm run build:qa-product)"),
-		assertRegularFile(paths.yaosManifest, "YAOS manifest"),
+		assertRegularFile(paths.yaosManifest, "QA product manifest (run npm run build:qa-product)"),
 		assertRegularFile(paths.harnessBuild, "QA harness build (run npm run build:harness)"),
 		assertRegularFile(paths.harnessManifest, "QA harness manifest"),
 	]);

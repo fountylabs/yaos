@@ -1,7 +1,10 @@
 import * as Y from "yjs";
 import { gzipSync } from "fflate";
-import { mapWithConcurrency } from "./shared/concurrency";
 import { sha256Hex } from "./hex";
+import { fitsR2Budget } from "./r2Budget";
+import { MAX_SNAPSHOT_COMPRESSED_BYTES, MAX_SNAPSHOT_DOCUMENT_BYTES } from "./shared/documentLimits";
+import { readMetaPath, isMetaDeleted } from "./documentSummary";
+import { usesLegacyPathModel } from "./schemaModel";
 
 // -------------------------------------------------------------------
 // Types
@@ -46,6 +49,8 @@ export interface SnapshotIndex {
 	semanticHash?: string;
 }
 
+type SnapshotSummary = Omit<SnapshotIndex, "referencedBlobHashes">;
+
 export interface SnapshotResult {
 	status: "created" | "noop" | "unavailable";
 	snapshotId?: string;
@@ -62,16 +67,7 @@ export interface CreateSnapshotOptions {
 	reason?: SnapshotReason;
 	/** Explicitly set pinned status. Defaults: manual=true, daily=false. */
 	pinned?: boolean;
-	/**
-	 * Precomputed raw CRDT update to avoid double-encoding.
-	 * If provided, createSnapshot will not call Y.encodeStateAsUpdate again.
-	 */
-	precomputedRawUpdate?: Uint8Array;
-	/**
-	 * Precomputed SHA-256 hex of the raw update.
-	 * Must correspond to precomputedRawUpdate if both are provided.
-	 */
-	precomputedFullUpdateHash?: string;
+	prepared?: Awaited<ReturnType<typeof prepareSnapshot>>;
 }
 
 // -------------------------------------------------------------------
@@ -102,7 +98,12 @@ export interface RetentionOptions {
 	pruneLegacy?: boolean;
 }
 
-const SNAPSHOT_FETCH_CONCURRENCY = 4;
+const MAX_INDEX_BYTES = 2 * 1024 ** 2;
+const MAX_LEGACY_LIST_BYTES = 12 * 1024 ** 2;
+const SNAPSHOT_BUDGET = { objects: 512, bytes: 2 * 1024 ** 3 };
+// Keep headroom for automatic recovery even if manual snapshots are pinned.
+const PROTECTED_SNAPSHOT_BUDGET = { objects: 448, bytes: 1280 * 1024 ** 2 };
+export class SnapshotQuotaError extends Error {}
 
 export function today(): string {
 	return new Date().toISOString().slice(0, 10);
@@ -134,14 +135,15 @@ function normalizeBytes(data: ArrayBuffer | ArrayBufferView): Uint8Array {
 	return new Uint8Array(data);
 }
 
-async function listAllKeys(bucket: R2Bucket, prefix: string): Promise<string[]> {
+async function listSnapshotKeys(bucket: R2Bucket, prefix: string): Promise<{ keys: string[]; limited: boolean }> {
 	const keys: string[] = [];
+	const scanLimit = 4096;
 	let cursor: string | undefined;
 
 	while (true) {
 		const page = await bucket.list({
 			prefix,
-			limit: 1000,
+			limit: Math.min(1000, scanLimit - keys.length),
 			cursor,
 		});
 
@@ -150,10 +152,13 @@ async function listAllKeys(bucket: R2Bucket, prefix: string): Promise<string[]> 
 		}
 
 		if (!page.truncated) break;
+		if (keys.length >= scanLimit || !page.cursor || page.cursor === cursor || !page.objects.length) {
+			return { keys, limited: true };
+		}
 		cursor = page.cursor;
 	}
 
-	return keys;
+	return { keys, limited: false };
 }
 
 export async function hasSnapshotForDay(
@@ -247,15 +252,77 @@ function latestIndexKey(vaultId: string): string {
  * Retrieve the latest snapshot index without scanning all snapshot keys.
  * Falls back to null if no latest pointer exists yet.
  */
+function summarizeIndex(index: SnapshotIndex): SnapshotSummary {
+	const boundedString = (value: unknown, max: number) => typeof value === "string" ? value.slice(0, max) : undefined;
+	const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+	return {
+		snapshotId: boundedString(index.snapshotId, 64) ?? "",
+		vaultId: boundedString(index.vaultId, 180) ?? "",
+		createdAt: boundedString(index.createdAt, 40) ?? "",
+		day: boundedString(index.day, 10) ?? "",
+		schemaVersion: typeof index.schemaVersion === "number" ? index.schemaVersion : undefined,
+		markdownFileCount: count(index.markdownFileCount),
+		blobFileCount: count(index.blobFileCount),
+		crdtSizeBytes: count(index.crdtSizeBytes),
+		crdtRawSizeBytes: count(index.crdtRawSizeBytes),
+		triggeredBy: boundedString(index.triggeredBy, 128),
+		fullUpdateHash: boundedString(index.fullUpdateHash, 64),
+		structureHash: boundedString(index.structureHash, 64),
+		stateVectorHash: boundedString(index.stateVectorHash, 64),
+		semanticHash: boundedString(index.semanticHash, 64),
+		pinned: index.pinned === true,
+		reason: typeof index.reason === "string" ? index.reason.slice(0, 32) as SnapshotReason : undefined,
+	};
+}
+
+export async function prepareSnapshot(document: Y.Doc) {
+	// Capture the raw state and all index inputs in the same synchronous turn.
+	// Other requests can modify the document while the hashes are pending.
+	const rawUpdate = Y.encodeStateAsUpdate(document);
+	if (rawUpdate.byteLength > MAX_SNAPSHOT_DOCUMENT_BYTES) throw new SnapshotQuotaError();
+	const pathToBlob = document.getMap<unknown>("pathToBlob");
+	const referencedBlobHashes = new Set<string>();
+	pathToBlob.forEach((ref: unknown) => {
+		if (!ref || typeof ref !== "object" || !("hash" in ref)) return;
+		const hash = (ref as { hash?: unknown }).hash;
+		if (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash)) referencedBlobHashes.add(hash);
+	});
+	const schemaVersion = document.getMap("sys").get("schemaVersion");
+	const markdownFileCount = countSnapshotNotes(document);
+	const blobFileCount = pathToBlob.size;
+	const [fullUpdateHash, structureHash] = await Promise.all([
+		sha256Hex(rawUpdate),
+		computeStructureHash(document),
+	]);
+	return {
+		rawUpdate, fullUpdateHash, structureHash, markdownFileCount, blobFileCount,
+		schemaVersion: typeof schemaVersion === "number" ? schemaVersion : undefined,
+		referencedBlobHashes: [...referencedBlobHashes],
+	};
+}
+
+function discardObject(object: R2ObjectBody): void {
+	void object.body?.cancel().catch(() => {});
+}
+
+async function readSnapshotIndex(object: R2ObjectBody): Promise<SnapshotIndex | null> {
+	if (object.size > MAX_INDEX_BYTES) {
+		discardObject(object);
+		return null;
+	}
+	return JSON.parse(await object.text()) as SnapshotIndex | null;
+}
+
 export async function getLatestSnapshotIndex(
 	vaultId: string,
 	bucket: R2Bucket,
-): Promise<SnapshotIndex | null> {
+): Promise<SnapshotSummary | null> {
 	try {
 		const object = await bucket.get(latestIndexKey(vaultId));
 		if (!object) return null;
-		const text = await object.text();
-		return JSON.parse(text) as SnapshotIndex;
+		const index = await readSnapshotIndex(object);
+		if (!index || index.vaultId !== vaultId || dayFromSnapshotId(index.snapshotId) !== index.day) return null;
+		return summarizeIndex(index);
 	} catch {
 		return null;
 	}
@@ -275,7 +342,7 @@ export async function getLatestSnapshotIndex(
  */
 export async function verifySnapshotExists(
 	vaultId: string,
-	index: SnapshotIndex,
+	index: SnapshotSummary,
 	bucket: R2Bucket,
 ): Promise<boolean> {
 	const prefix = snapshotPrefix(vaultId, index.day, index.snapshotId);
@@ -285,20 +352,21 @@ export async function verifySnapshotExists(
 	]);
 
 	// Payload must exist
-	if (!payloadHead) return false;
-
-	// Index must exist and be parseable
 	if (!indexObj) return false;
-	let storedIndex: SnapshotIndex;
-	try {
-		const text = await indexObj.text();
-		storedIndex = JSON.parse(text) as SnapshotIndex;
-	} catch {
-		return false; // Malformed JSON
+	if (!payloadHead) {
+		discardObject(indexObj);
+		return false;
 	}
+	let storedIndex: SnapshotIndex | null;
+	try {
+		storedIndex = await readSnapshotIndex(indexObj);
+	} catch {
+		return false;
+	}
+	if (!storedIndex) return false;
 
 	// Verify consistency between pointer and stored index
-	if (storedIndex.snapshotId !== index.snapshotId) return false;
+	if (storedIndex.snapshotId !== index.snapshotId || storedIndex.vaultId !== vaultId || storedIndex.day !== index.day) return false;
 	if (storedIndex.fullUpdateHash && index.fullUpdateHash &&
 		storedIndex.fullUpdateHash !== index.fullUpdateHash) return false;
 
@@ -315,7 +383,7 @@ export async function verifySnapshotExists(
  */
 async function writeLatestIndex(
 	vaultId: string,
-	index: SnapshotIndex,
+	index: SnapshotSummary,
 	bucket: R2Bucket,
 ): Promise<void> {
 	await bucket.put(latestIndexKey(vaultId), JSON.stringify(index), {
@@ -326,6 +394,16 @@ async function writeLatestIndex(
 // -------------------------------------------------------------------
 // Snapshot creation
 // -------------------------------------------------------------------
+
+function countSnapshotNotes(doc: Y.Doc): number {
+	if (usesLegacyPathModel(doc)) return doc.getMap("pathToId").size;
+	const activePaths = new Set<string>();
+	doc.getMap("meta").forEach((value) => {
+		const path = readMetaPath(value);
+		if (path && !isMetaDeleted(value)) activePaths.add(path);
+	});
+	return activePaths.size;
+}
 
 export async function createSnapshot(
 	ydoc: Y.Doc,
@@ -345,47 +423,37 @@ export async function createSnapshot(
 	const snapshotId = generateSnapshotId();
 	const prefix = snapshotPrefix(vaultId, day, snapshotId);
 
-	// Use precomputed raw update if available (avoids double O(doc) encode)
-	const rawUpdate = opts.precomputedRawUpdate ?? Y.encodeStateAsUpdate(ydoc);
+	const { rawUpdate, ...capturedIndex } = opts.prepared ?? await prepareSnapshot(ydoc);
 	const compressed = gzipSync(rawUpdate);
 
-	const pathToId = ydoc.getMap<string>("pathToId");
-	const pathToBlob = ydoc.getMap<unknown>("pathToBlob");
-	const sys = ydoc.getMap<unknown>("sys");
-
-	const referencedBlobHashes: string[] = [];
-	pathToBlob.forEach((ref: unknown) => {
-		if (!ref || typeof ref !== "object" || !("hash" in ref)) return;
-		const hash = (ref as { hash?: unknown }).hash;
-		if (typeof hash === "string") {
-			referencedBlobHashes.push(hash);
-		}
-	});
-
-	const [fullUpdateHash, structureHash] = await Promise.all([
-		opts.precomputedFullUpdateHash
-			? Promise.resolve(opts.precomputedFullUpdateHash)
-			: sha256Hex(rawUpdate),
-		computeStructureHash(ydoc),
-	]);
-
 	const index: SnapshotIndex = {
+		...capturedIndex,
 		snapshotId,
 		vaultId,
 		createdAt: new Date().toISOString(),
 		day,
-		schemaVersion: sys.get("schemaVersion") as number | undefined,
-		markdownFileCount: pathToId.size,
-		blobFileCount: pathToBlob.size,
 		crdtSizeBytes: compressed.byteLength,
 		crdtRawSizeBytes: rawUpdate.byteLength,
-		referencedBlobHashes,
 		triggeredBy: opts.triggeredBy,
-		fullUpdateHash,
-		structureHash,
 		pinned,
 		reason,
 	};
+	const indexJson = JSON.stringify(index);
+	const indexBytes = new TextEncoder().encode(indexJson).byteLength;
+	if (indexBytes > MAX_INDEX_BYTES) throw new SnapshotQuotaError("Snapshot index exceeds the byte limit");
+	const summary = summarizeIndex(index);
+	const summaryJson = JSON.stringify(summary);
+	// The latest pointer is itself a summary. Existing full pointers remain readable.
+	const additionalBytes = compressed.byteLength + indexBytes + new TextEncoder().encode(summaryJson).byteLength;
+	const budget = reason === "daily" && !pinned ? SNAPSHOT_BUDGET : PROTECTED_SNAPSHOT_BUDGET;
+	const fitsBudget = () => fitsR2Budget(bucket, `v1/${vaultId}/snapshots/`, 3, additionalBytes, budget);
+	if (!await fitsBudget()) {
+		if (reason !== "daily" || pinned) throw new SnapshotQuotaError();
+		// A full bucket can prevent daily backups from reaching post-write
+		// retention. Prune eligible snapshots and check the budget again.
+		const { pruned } = await applyRetention(vaultId, bucket);
+		if (pruned === 0 || !await fitsBudget()) throw new SnapshotQuotaError();
+	}
 
 	// Write payload and index first. Pointer MUST come after.
 	// If pointer writes before payload is durable, we get a corrupt
@@ -396,7 +464,8 @@ export async function createSnapshot(
 				contentType: "application/gzip",
 			},
 		}),
-		bucket.put(`${prefix}/index.json`, JSON.stringify(index), {
+		bucket.put(`${prefix}/index.json`, indexJson, {
+			customMetadata: { summary: summaryJson },
 			httpMetadata: {
 				contentType: "application/json",
 			},
@@ -404,7 +473,7 @@ export async function createSnapshot(
 	]);
 
 	// Only write latest pointer after payload + index are durable.
-	await writeLatestIndex(vaultId, index, bucket);
+	await writeLatestIndex(vaultId, summary, bucket);
 
 	return index;
 }
@@ -414,7 +483,7 @@ export async function createSnapshot(
 // -------------------------------------------------------------------
 
 export interface ListSnapshotsResult {
-	snapshots: SnapshotIndex[];
+	snapshots: SnapshotSummary[];
 	/** Number of index keys found (may exceed fetched count). */
 	totalIndexKeys: number;
 	/** True if listing was capped before fetching all indexes. */
@@ -426,38 +495,48 @@ export async function listSnapshots(
 	bucket: R2Bucket,
 	limit?: number,
 ): Promise<ListSnapshotsResult> {
-	// NOTE: This still does a full key scan. The key listing is unbounded.
-	// A proper v1 catalog would avoid this. For Phase 0, we are honest about
-	// this limitation: we cap *index fetches* but the key scan is O(snapshots).
-	const keys = await listAllKeys(bucket, `v1/${vaultId}/snapshots/`);
-	const indexKeys = keys
-		.filter((key) => key.endsWith("/index.json") && !key.endsWith(LATEST_INDEX_KEY_SUFFIX))
-		.sort()
-		.reverse(); // newest day prefixes first (lexicographic desc of YYYY-MM-DD)
-
+	const inventory = await listSnapshotKeys(bucket, `v1/${vaultId}/snapshots/`);
+	const { keys } = inventory;
+	const indexKeys = keys.filter((key) => key.endsWith("/index.json")).sort().reverse();
 	const totalIndexKeys = indexKeys.length;
-	const bounded = limit ? indexKeys.slice(0, limit) : indexKeys;
-	const limited = limit ? indexKeys.length > limit : false;
-
-	const indexes = await mapWithConcurrency(
-		bounded,
-		SNAPSHOT_FETCH_CONCURRENCY,
-		async (key) => {
-			try {
-				const object = await bucket.get(key);
-				if (!object) return null;
-				const text = await object.text();
-				return JSON.parse(text) as SnapshotIndex;
-			} catch {
-				return null;
+	const bounded = indexKeys.slice(0, limit ?? SNAPSHOT_BUDGET.objects);
+	let limited = inventory.limited || bounded.length < totalIndexKeys;
+	let legacyBytes = 0;
+	const snapshots: SnapshotSummary[] = [];
+	for (const key of bounded) {
+		try {
+			const object = await bucket.get(key);
+			if (!object) {
+				limited = true;
+				continue;
 			}
-		},
-	);
-
-	const snapshots = indexes
-		.filter((index): index is SnapshotIndex => index !== null)
-		.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
+			const compact = object.customMetadata?.summary;
+			let index: SnapshotIndex | null;
+			if (compact && compact.length <= 2048) {
+				discardObject(object);
+				index = JSON.parse(compact) as SnapshotIndex | null;
+			} else {
+				if (object.size > MAX_INDEX_BYTES || legacyBytes + object.size > MAX_LEGACY_LIST_BYTES) {
+					discardObject(object);
+					limited = true;
+					continue;
+				}
+				legacyBytes += object.size;
+				index = await readSnapshotIndex(object);
+			}
+			if (!index || index.vaultId !== vaultId ||
+				`${snapshotPrefix(vaultId, index.day, index.snapshotId)}/index.json` !== key ||
+				dayFromSnapshotId(index.snapshotId) !== index.day ||
+				!Number.isFinite(Date.parse(index.createdAt))) {
+				limited = true;
+				continue;
+			}
+			snapshots.push(summarizeIndex(index));
+		} catch {
+			limited = true;
+		}
+	}
+	snapshots.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 	return { snapshots, totalIndexKeys, limited };
 }
 
@@ -531,9 +610,16 @@ export async function getSnapshotPayload(
 		bucket.get(`${prefix}/crdt.bin.gz`),
 	]);
 
-	if (!indexObject || !payloadObject) return null;
-
-	const index = JSON.parse(await indexObject.text()) as SnapshotIndex;
+	if (!indexObject || !payloadObject || payloadObject.size > MAX_SNAPSHOT_COMPRESSED_BYTES) {
+		if (indexObject) discardObject(indexObject);
+		if (payloadObject) discardObject(payloadObject);
+		return null;
+	}
+	const index = await readSnapshotIndex(indexObject).catch(() => null);
+	if (!index || index.snapshotId !== snapshotId || index.day !== day || index.vaultId !== vaultId) {
+		discardObject(payloadObject);
+		return null;
+	}
 	const body = await payloadObject.arrayBuffer();
 	return {
 		index,
@@ -559,12 +645,12 @@ export async function getSnapshotPayload(
  *   - Keep the newest snapshot per month for `keepMonthly` months.
  *   - Everything else is a prune candidate.
  */
-export function selectRetention(
-	snapshots: SnapshotIndex[],
+export function selectRetention<T extends SnapshotSummary>(
+	snapshots: T[],
 	policy: RetentionPolicy = DEFAULT_RETENTION,
 	now: Date = new Date(),
 	options: RetentionOptions = {},
-): { keep: SnapshotIndex[]; prune: SnapshotIndex[] } {
+): { keep: T[]; prune: T[] } {
 	if (snapshots.length === 0) return { keep: [], prune: [] };
 
 	const { pruneLegacy = false } = options;
@@ -633,8 +719,8 @@ export function selectRetention(
 		}
 	}
 
-	const keep: SnapshotIndex[] = [];
-	const prune: SnapshotIndex[] = [];
+	const keep: T[] = [];
+	const prune: T[] = [];
 	for (const s of snapshots) {
 		if (keepSet.has(s.snapshotId)) {
 			keep.push(s);
@@ -651,7 +737,7 @@ export function selectRetention(
  */
 export async function pruneSnapshots(
 	vaultId: string,
-	toPrune: SnapshotIndex[],
+	toPrune: SnapshotSummary[],
 	bucket: R2Bucket,
 ): Promise<{ deleted: number; failed: number; errors: string[] }> {
 	let deleted = 0;
@@ -682,7 +768,8 @@ export async function applyRetention(
 	policy: RetentionPolicy = DEFAULT_RETENTION,
 	options: RetentionOptions = {},
 ): Promise<{ kept: number; pruned: number; failed: number; errors: string[] }> {
-	const { snapshots: all } = await listSnapshots(vaultId, bucket);
+	const { snapshots: all, limited } = await listSnapshots(vaultId, bucket);
+	if (limited) return { kept: all.length, pruned: 0, failed: 1, errors: ["Snapshot inventory incomplete"] };
 	const { keep, prune } = selectRetention(all, policy, new Date(), options);
 	if (prune.length === 0) return { kept: keep.length, pruned: 0, failed: 0, errors: [] };
 	const result = await pruneSnapshots(vaultId, prune, bucket);

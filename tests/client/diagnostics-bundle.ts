@@ -56,6 +56,7 @@ if (typeof globalThis.crypto === "undefined") {
 
 // Import from the pure module directly — no Obsidian imports, no ConfirmModal.
 import {
+	buildShareableTraceEvents,
 	buildTraceHeader,
 	TRACE_HEADER_FORMAT_VERSION,
 	type TraceHeaderInput,
@@ -369,23 +370,7 @@ s.section("Test 6: pathId namespace is self-describing");
 {
 	const { header } = await buildTraceHeader(makeInput(), { redacted: true });
 
-	const identity = header.traceIdentity as Record<string, unknown>;
-	s.check(identity.traceId === "trace-test-001", "traceIdentity carries the traceId");
-	s.check(
-		identity.pathPseudonymSaltFingerprint === "f".repeat(32),
-		"traceIdentity publishes the salt fingerprint so two traces can be matched",
-	);
-
-	const scheme = header.pathPseudonymization as Record<string, unknown>;
-	s.check(
-		typeof scheme.scheme === "string" && (scheme.scheme as string).includes("sha256"),
-		"the pseudonymization scheme is spelled out",
-	);
-	s.check(scheme.saltScope === "vault", "the salt scope is stated as vault");
-	s.check(
-		scheme.stableAcrossDevicesOfSameVault === true,
-		"the header states that pathIds correlate across devices of one vault",
-	);
+	s.check(!("traceIdentity" in header), "redacted header removes stable trace identities");
 }
 
 // ── Test 7: leak detection fires when a path survives redaction ──────────────
@@ -403,10 +388,10 @@ s.section("Test 7: leakDetected fires on a real redaction escape");
 
 	const { header, leakDetected } = await buildTraceHeader(leaky, { redacted: true });
 	s.check(
-		JSON.stringify(header).includes(KNOWN_PATH_1),
-		"precondition: a path used as an object key survives the deep walker",
+		!JSON.stringify(header).includes(KNOWN_PATH_1),
+		"redacted header drops arbitrary nested keys",
 	);
-	s.check(leakDetected, "leakDetected is true when a known path survives into the header");
+	s.check(!leakDetected, "no private path survives the allowlist");
 
 	const { leakDetected: cleanRun } = await buildTraceHeader(makeInput(), { redacted: true });
 	s.check(!cleanRun, "leakDetected is false on a correctly redacted header");
@@ -450,14 +435,8 @@ s.section("Test 9: vault vs CRDT comparison");
 	s.check(missingOnDiskCount === 0, "no paths missing on disk");
 	s.check(hashMismatchCount === 0, "no hash mismatches (KNOWN_PATH_1 matches)");
 	s.check(comparison.comparedFileCount === 2, "comparedFileCount is 2");
-	s.check(comparison.matchingFileCount === 1, "matchingFileCount is 1");
-
-	const missing = comparison.filesMissingInCrdt as Array<Record<string, unknown>>;
-	s.check(missing.length === 1, "filesMissingInCrdt has one entry");
-	s.check(
-		missing[0]?.pathId === PATH_ID_2 && missing[0]?.path === undefined,
-		"redacted comparison entries carry the pathId only, joinable against the event lines",
-	);
+	s.check(comparison.filesMissingInCrdtCount === 1, "shareable comparison has one missing file");
+	s.check(!("filesMissingInCrdt" in comparison), "shareable comparison omits path identities");
 
 	const { header: fullHeader } = await buildTraceHeader(makeInput(), { redacted: false });
 	const fullMissing = (fullHeader.vaultVersusCrdtComparison as Record<string, unknown>)
@@ -503,8 +482,8 @@ s.section("Test 10: redacted — unseeded paths in log text");
 		"redacted: full content hashes are truncated",
 	);
 	s.check(
-		serialized.includes(`${FULL_CONTENT_HASH.slice(0, 12)}…`),
-		"redacted: content hash prefix remains for correlation",
+		!serialized.includes(FULL_CONTENT_HASH.slice(0, 12)),
+		"redacted: content hash prefixes are omitted",
 	);
 
 	const { header: fullHeader } = await buildTraceHeader(makeInput(), { redacted: false });
@@ -546,7 +525,16 @@ s.section("Test 11: null state still produces a usable header");
 	s.check(header.syncState === null, "syncState is null rather than invented");
 	s.check(header.vaultVersusCrdtComparison === null, "comparison is null rather than invented");
 	s.check(header.recordType === "trace-header", "header is still self-identifying");
-	s.check(header.generatedAt === "2026-05-10T00:00:05.000Z", "generatedAt falls back to exportedAt");
+	s.check(!("generatedAt" in header), "shareable header omits the timestamp");
 	s.check(!leakDetected, "no state means no known paths and no leak");
+}
+s.section("Shareable event field allowlist");
+{
+	const event = { kind: "debug.trace.started", ts: 1, seq: 1, pathId: "p:" + "a".repeat(32),
+		traceId: "private-trace-id", reason: "private-reason", data: { token: "private-token", path: "private-path" } };
+	const events = buildShareableTraceEvents(JSON.stringify(event) + "\ninvalid\n" + JSON.stringify({ ...event, seq: 2 }));
+	s.check(events.length === 2, "known event records survive projection");
+	s.check(events.every((line) => !line.includes("private") && line.includes('"pathId":"p:1"')),
+		"event projection discards private fields and gives paths a local alias");
 }
 await s.done();

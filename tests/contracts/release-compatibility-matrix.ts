@@ -76,15 +76,15 @@ s.section("Emitted release artifact contract");
 		emittedManifest.minCompatiblePluginVersionForServer === SERVER_MIN_COMPATIBLE_PLUGIN_VERSION_FOR_SERVER,
 		"emitted manifest has the server's plugin floor",
 	);
-	s.check(emittedManifest.releaseType === "compatible", "emitted manifest reflects the non-migration release type");
+	s.check(emittedManifest.releaseType === "migration-required", "emitted manifest records the required Access migration");
 	s.check(emittedManifest.autoUpdateEligible === false, "emitted manifest disables unattended updates");
-	s.check(emittedManifest.upgradeOrder === "either", "emitted manifest declares either upgrade order");
+	s.check(emittedManifest.upgradeOrder === "server-first", "emitted manifest requires server-first staging and admission");
 	s.check(
 		emittedManifest.releaseNotesUrl.endsWith(`/tag/${packageJson.version}`),
 		"emitted manifest release notes target the plugin release tag",
 	);
 	s.check(
-		emittedManifest.upgradeGuideUrl === "https://github.com/kavinsood/yaos#updating-your-server",
+		emittedManifest.upgradeGuideUrl === "https://github.com/fountylabs/yaos/blob/main/docs/access-operations.md",
 		"emitted manifest has the canonical upgrade guide URL",
 	);
 
@@ -108,7 +108,7 @@ s.section("Emitted release artifact contract");
 		JSON.stringify(embeddedManifest.protectedFiles) === JSON.stringify(["wrangler.toml"]),
 		"server archive protects only operator-owned wrangler.toml",
 	);
-	const expectedOwnedPaths = [".gitlab-ci.yml", "package.json", "package-lock.json", "scripts", "tsconfig.json", "src"];
+	const expectedOwnedPaths = ["package.json", "package-lock.json", "scripts", "tsconfig.json", "src"];
 	s.check(
 		JSON.stringify(embeddedManifest.updateOwnedPaths) === JSON.stringify(expectedOwnedPaths),
 		"server archive declares the exact update-owned path set",
@@ -120,6 +120,10 @@ s.section("Emitted release artifact contract");
 		);
 	}
 	s.check(archiveEntries.includes("wrangler.toml"), "server archive contains the protected wrangler.toml template");
+	s.check(
+		archiveEntries.includes("wrangler.staging.example.toml") && archiveEntries.includes("access-app.example.json"),
+		"server archive includes the Access and staging deployment templates",
+	);
 }
 
 s.section("Runtime compatibility decision matrix");

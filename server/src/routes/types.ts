@@ -3,19 +3,26 @@ import type { StoredServerConfig } from "../config";
 
 export interface Env {
 	SYNC_TOKEN?: string;
+	YAOS_AUTH_MODE?: string;
+	YAOS_PUBLIC_ORIGIN?: string;
+	YAOS_ACCESS_TEAM_DOMAIN?: string;
+	YAOS_ACCESS_AUD?: string;
+	YAOS_ACCESS_OWNER_EMAILS?: string;
+	YAOS_CORS_ORIGINS?: string;
+	/** Comma-separated existing room IDs. Required for Access sync. */
+	YAOS_VAULT_IDS?: string;
 	YAOS_CANONICAL_REPO?: string;
 	YAOS_SYNC: DurableObjectNamespace<VaultSyncServer>;
 	YAOS_CONFIG: DurableObjectNamespace;
 	YAOS_BUCKET?: R2Bucket;
 	/**
 	 * Set to any non-empty string to reject WebSocket connections that use
-	 * the legacy ?token= query parameter instead of a short-lived ticket.
-	 * Enables this after all clients in your deployment have upgraded to
-	 * Release N (ticket-aware plugin).  Emits a console.warn on every legacy
-	 * auth attempt even when not set, so you can monitor adoption before
-	 * disabling.
+	 * an Authorization header instead of a short-lived ticket.
+	 * Query-string bearer credentials are always rejected.
 	 */
 	YAOS_DISABLE_LEGACY_WS_TOKEN?: string;
+	/** Separate random 32-byte (hex) secret for the legacy-only ticket signer. */
+	YAOS_TICKET_SIGNING_KEY?: string;
 	/**
 	 * Override the ticket TTL (milliseconds) for testing.
 	 * When set, the ticket endpoint issues tickets with this TTL instead of

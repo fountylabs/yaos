@@ -1,7 +1,7 @@
 import * as Y from "yjs";
 import YSyncProvider from "y-partyserver/provider";
 import { IndexeddbPersistence } from "y-indexeddb";
-import { normalizePath } from "obsidian";
+import { normalizePath, Platform } from "obsidian";
 import { type BlobRef, type BlobMeta, type BlobTombstone } from "../types";
 import {
 	decodeFileMeta,
@@ -37,6 +37,9 @@ import type { CandidateStore, ScopeKey, ScopeMetadata } from "./candidateStore";
 import { PRODUCT_EVENT_KIND } from "../observability/productEventKinds";
 import type { ProductFlightPathEventInput } from "../observability/traceSink";
 import { TICKET_REFRESH_BUFFER_MS, patchTicketInUrl } from "./socketTicket";
+import { AccessSyncProvider } from "./accessProvider";
+
+declare const __YAOS_QA_HARNESS_ENABLED__: boolean;
 
 /** Current schema version. Stored in sys.schemaVersion. */
 export { SCHEMA_VERSION } from "./schema";
@@ -138,7 +141,7 @@ type ServerReceiptStartupValidation =
  */
 export class VaultSync {
 	readonly ydoc: Y.Doc;
-	readonly provider: YSyncProvider;
+	readonly provider: YSyncProvider | AccessSyncProvider;
 	readonly persistence: IndexeddbPersistence;
 	readonly updateTracker: UpdateTracker;
 	readonly serverAckTracker: ServerAckTracker;
@@ -261,6 +264,8 @@ export class VaultSync {
 	private _serverAckScope: (ScopeKey & ScopeMetadata) | null = null;
 	private _serverAckPersistenceUnavailable = false;
 	private _serverReceiptStartupValidation: ServerReceiptStartupValidation = "not_started";
+	private _roomIdentityStorageKey: string | null = null;
+	private _destroying = false;
 	private readonly _svEchoCounters = createSvEchoCounters();
 
 	/** Buffered renames for batch flush. */
@@ -300,6 +305,11 @@ export class VaultSync {
 			trace?: TraceRecord;
 			onFlightEvent?: (event: Record<string, unknown>) => void;
 			onFlightPathEvent?: (event: ProductFlightPathEventInput) => void;
+			accessRequest?: (path: string, init: RequestInit) => Promise<Response>;
+			accessSlots?: Set<"pull" | "push">;
+			hasAccessSession?: () => boolean;
+			showPresence?: () => boolean;
+			localQaLegacyTransport?: boolean;
 			/**
 			 * Optional callback returning a short-lived WebSocket ticket.
 			 * Called once during initial connection via async params().
@@ -380,11 +390,37 @@ export class VaultSync {
 				// Open failure is already captured above.
 			});
 
-		this._getSocketTicket = options?.getSocketTicket ?? null;
-		const longLivedToken = settings.token;
+		this.serverAckTracker = new ServerAckTracker(this.trace, this.onFlightEvent);
+		const handleAccessError = (code: string) => {
+			this.log(`Access sync error: ${code}`);
+			this.trace?.("sync", "access-sync-error", { code });
+			if (code === "storage_unavailable") {
+				this.serverAckTracker.recordStorageFailure();
+				options?.onServerReceiptStatusChanged?.();
+			}
+			const needsAttention = [
+				"update_required", "room_identity_changed", "permission_denied", "yaos_token_rejected",
+				"configuration", "invalid_profile", "payload_too_large", "local_room_identity_unavailable",
+			].includes(code);
+			if (needsAttention) {
+				this._fatalAuthError = true;
+				this._fatalAuthCode = code === "permission_denied" || code === "yaos_token_rejected"
+					? "unauthorized" : "update_required";
+				this._fatalAuthDetails = { clientSchemaVersion: SCHEMA_VERSION, roomSchemaVersion: null, reason: code };
+				this.resolvePendingProviderSyncWaiters(false);
+			}
+			if (code === "sign_in_required" || code === "access_required") {
+				this.resolvePendingProviderSyncWaiters(false);
+			}
+		};
+		const localQaLegacy = __YAOS_QA_HARNESS_ENABLED__ && options?.localQaLegacyTransport === true;
+		if (localQaLegacy) this._getSocketTicket = options?.getSocketTicket ?? null;
 		const syncPrefix = `/vault/sync/${encodeURIComponent(roomId)}`;
-
-		this.provider = new YSyncProvider(settings.host, roomId, this.ydoc, {
+		const roomStorageKey = (): string => {
+			if (!this._roomIdentityStorageKey) throw new Error("missing room scope");
+			return this._roomIdentityStorageKey;
+		};
+		this.provider = localQaLegacy ? new YSyncProvider(settings.host, roomId, this.ydoc, {
 			prefix: syncPrefix,
 			params: async () => {
 				// Build base params (schema version + optional trace context).
@@ -396,9 +432,6 @@ export class VaultSync {
 					p.trace = options.traceContext.traceId;
 					p.boot = options.traceContext.bootId;
 				}
-				// Prefer a short-lived ticket when available; fall back to the
-				// long-lived token for servers that do not yet support tickets.
-				//
 				// NOTE: this callback is invoked once by YProvider.connect() on
 				// initial connection.  y-partyserver's internal reconnect loop
 				// (setupWS) reuses provider.url directly without re-calling
@@ -407,18 +440,28 @@ export class VaultSync {
 				// ticket. See docs/architecture.md § Authentication and schema
 				// admission.
 				const ticketResult = this._getSocketTicket ? await this._getSocketTicket() : null;
-				if (ticketResult) {
-					p.ticket = ticketResult.value;
-					// Schedule proactive URL refresh before this ticket expires.
-					this.scheduleSocketTicketRefresh(ticketResult);
-				} else {
-					p.token = longLivedToken;
-				}
+				if (!ticketResult) throw new Error("Legacy QA sync requires a socket ticket");
+				p.ticket = ticketResult.value;
+				this.scheduleSocketTicketRefresh(ticketResult);
 				return p;
 			},
 			connect: false,
 			maxBackoffTime: MAX_BACKOFF_TIME_MS,
-		});
+		}) : new AccessSyncProvider(this.ydoc, {
+			request: options?.accessRequest ?? (() => Promise.reject(new Error("no Access HTTP client"))),
+			exchangePath: `/vault/${encodeURIComponent(roomId)}/sync/exchange`,
+			slots: options?.accessSlots ?? new Set(),
+			mobile: Platform.isMobile,
+			hasSession: options?.hasAccessSession ?? (() => false),
+			showPresence: options?.showPresence ?? (() => settings.showRemoteCursors),
+			readRoomIdentity: () => window.localStorage.getItem(roomStorageKey()),
+			writeRoomIdentity: (identity) => window.localStorage.setItem(roomStorageKey(), identity),
+			onError: handleAccessError,
+			onReceipt: (ack, revision) => {
+				this.serverAckTracker.recordBatchReceipt(ack.batchId, ack.localRevisionThrough, revision);
+				options?.onServerReceiptStatusChanged?.();
+			},
+		}, this.persistence);
 
 		// Wire update tracker before any Y.Doc events so timestamps are captured.
 		this.updateTracker = new UpdateTracker();
@@ -429,17 +472,17 @@ export class VaultSync {
 			this.persistence,
 		);
 
-		this.serverAckTracker = new ServerAckTracker(this.trace, this.onFlightEvent);
-
 		// Track connection generations for reconnect detection
 		this.provider.on("status", (event: { status: string }) => {
 			this.log(
 				`Provider status=${event.status} ` +
-				`(wsconnected=${this.provider.wsconnected}, synced=${this.provider.synced})`,
+				`(connected=${this.connected}, synced=${this.provider.synced})`,
 			);
 			if (event.status === "connected") {
 				this._connectionGeneration++;
 				this.log(`Connection generation: ${this._connectionGeneration}`);
+			} else if (event.status === "disconnected" && this.provider instanceof AccessSyncProvider) {
+				this._providerSynced = false;
 			} else if (event.status === "disconnected" && this._getSocketTicket) {
 				// Best-effort: refresh provider.url before the reconnect timer fires.
 				// The proactive timer (scheduleSocketTicketRefresh) is the primary
@@ -469,6 +512,7 @@ export class VaultSync {
 			this.resolvePendingProviderSyncWaiters(false);
 		};
 
+		if (this.provider instanceof AccessSyncProvider) return;
 		// y-partyserver emits "__YPS:" control payloads via "custom-message".
 		this.provider.on("custom-message", handleFatalAuthPayload);
 		this.provider.on("custom-message", (payload: string) => {
@@ -533,6 +577,7 @@ export class VaultSync {
 	waitForProviderSync(): Promise<boolean> {
 		if (this._providerSynced) return Promise.resolve(true);
 		if (this._fatalAuthError) return Promise.resolve(false);
+		if (this.provider instanceof AccessSyncProvider && !this.provider.canSync) return Promise.resolve(false);
 
 		return new Promise((resolve) => {
 			let settled = false;
@@ -591,6 +636,7 @@ export class VaultSync {
 				ackStoreVersion: 1,
 			};
 			const store = new IndexedDbCandidateStore(scope);
+			this._roomIdentityStorageKey = `yaos-access:room:${vaultIdHash}:${serverHostHash}`;
 			this._serverAckStore = store;
 			this._serverAckScope = scope;
 			this.serverAckTracker.attach(
@@ -612,6 +658,29 @@ export class VaultSync {
 			this._serverReceiptStartupValidation = "unavailable";
 			this.log(`Server receipt tracker unavailable: ${formatUnknown(err)}`);
 		}
+	}
+
+	startAccessTransport(localLoaded: boolean): void {
+		const provider = this.provider;
+		if (!(provider instanceof AccessSyncProvider)) return;
+		if (localLoaded) {
+			provider.startAfterLocalInitialization();
+			return;
+		}
+		void this.persistence.whenSynced.then(async () => {
+			if (this._destroying || this.checkSchemaVersion()) return;
+			if (this._serverAckStore && this._serverAckScope) {
+				await this.serverAckTracker.onStartup(this._serverAckStore, this._serverAckScope);
+				this._serverReceiptStartupValidation = "validated";
+			}
+			if (!this._destroying) provider.startAfterLocalInitialization();
+		}).catch(() => this.log("Access sync is waiting for local persistence"));
+	}
+
+	async waitForResetDelivery(): Promise<boolean> {
+		if (this.provider instanceof AccessSyncProvider) return await this.provider.waitForCurrentRevision(60_000);
+		await new Promise((resolve) => window.setTimeout(resolve, 500));
+		return true;
 	}
 
 	/**
@@ -1825,7 +1894,15 @@ export class VaultSync {
 	}
 
 	get connected(): boolean {
-		return this.provider.wsconnected;
+		return this.provider instanceof AccessSyncProvider ? this.provider.connected : this.provider.wsconnected;
+	}
+
+	get connecting(): boolean {
+		return this.provider instanceof AccessSyncProvider ? this.provider.connecting : this.provider.wsconnecting;
+	}
+
+	get usesAccessTransport(): boolean {
+		return this.provider instanceof AccessSyncProvider;
 	}
 
 	get connectionGeneration(): number {
@@ -2006,6 +2083,7 @@ export class VaultSync {
 	 * Preserves all other query params (schemaVersion, _pk, device, trace, boot).
 	 */
 	private patchProviderTicket(value: string): void {
+		if (this.provider instanceof AccessSyncProvider) return;
 		try {
 			this.provider.url = patchTicketInUrl(this.provider.url, value);
 			this.log("socket ticket refreshed in provider URL");
@@ -2045,12 +2123,14 @@ export class VaultSync {
 
 	async destroy(): Promise<void> {
 		this.log("Destroying VaultSync");
+		this._destroying = true;
+		if (this.provider instanceof AccessSyncProvider) this.provider.disconnect();
 		if (this._renameTimer) window.clearTimeout(this._renameTimer);
 		this.clearSocketTicketRefreshTimer();
 		this.clearPendingRenames();
 		await this.flushReceiptPersistence();
 
-		const ws = this.provider.ws;
+		const ws = this.provider instanceof AccessSyncProvider ? null : this.provider.ws;
 
 		// Force terminate the WebSocket to skip the 30s close handshake timeout in "ws" library (Node/Electron).
 		// Safe because it's a targeted call on our own instance.
@@ -2060,7 +2140,7 @@ export class VaultSync {
 
 		// Ensure Awareness interval is cleared (using public API).
 		// This is defensive; awareness-protocol already binds to doc destroy.
-		if (this.provider.awareness) {
+		if (!(this.provider instanceof AccessSyncProvider) && this.provider.awareness) {
 			this.provider.awareness.destroy();
 		}
 

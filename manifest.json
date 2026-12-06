@@ -1,9 +1,9 @@
 {
-	"id": "yaos",
-	"name": "YAOS",
-	"version": "2.1.1",
+	"id": "yaos-access",
+	"name": "YAOS Access",
+	"version": "2.2.0",
 	"minAppVersion": "1.13.0",
-	"description": "A zero-terminal, real-time sync engine powered by your own Cloudflare Worker.",
+	"description": "Local-first Obsidian sync through Cloudflare Access.",
 	"author": "Kavin",
 	"authorUrl": "https://github.com/kavinsood",
 	"isDesktopOnly": false

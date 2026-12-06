@@ -358,4 +358,36 @@ s.section("listSnapshots: still calls bucket.list (unchanged contract)");
 	await listSnapshots("vault-list-test", bucket);
 	s.check(bucket.listCalls >= 1, "listSnapshots still calls bucket.list at least once");
 }
+s.test("legacy indexes list without their attachment inventory and retain direct lookup", async () => {
+	const bucket = new FakeR2Bucket();
+	const vaultId = "a".repeat(180);
+	const snapshotId = snapshotIdForDate(new Date());
+	const keys = payloadKeys(vaultId, snapshotId);
+	const index = { ...makeIndex(snapshotId, vaultId), referencedBlobHashes: ["a".repeat(64)] };
+	await bucket.put(keys.index, JSON.stringify(index));
+	await bucket.put(keys.crdt, new Uint8Array([1, 2, 3, 4]));
+	const { snapshots, limited } = await listSnapshots(vaultId, bucket);
+	assertEqual(limited, false, "complete listing");
+	assertEqual(snapshots[0]?.snapshotId, snapshotId, "same snapshot listed");
+	assertEqual(snapshots[0]?.vaultId, vaultId, "full vault ID is preserved");
+	assertEqual(Object.hasOwn(snapshots[0] ?? {}, "referencedBlobHashes"), false, "no hash inventory in list");
+	const direct = await getSnapshotPayload(vaultId, snapshotId, bucket);
+	assertEqual(direct?.index.referencedBlobHashes[0], index.referencedBlobHashes[0], "detail preserves hash inventory");
+});
+
+s.test("legacy summaries respect the aggregate index budget", async () => {
+	const bucket = new FakeR2Bucket();
+	const vaultId = "legacy-index-budget";
+	const hashes = Array<string>(21_000).fill("a".repeat(64));
+	for (let i = 0; i < 10; i++) {
+		const snapshotId = snapshotIdForDate(new Date(Date.UTC(2026, 4, i + 1)));
+		await bucket.put(payloadKeys(vaultId, snapshotId).index, JSON.stringify({
+			...makeIndex(snapshotId, vaultId), referencedBlobHashes: hashes,
+		}));
+	}
+	const { totalIndexKeys, snapshots, limited } = await listSnapshots(vaultId, bucket);
+	assertEqual(totalIndexKeys, 10, "all index keys were identified");
+	assertEqual(snapshots.length, 8, "only indexes within the 12 MiB aggregate budget were parsed");
+	assertEqual(limited, true, "remaining indexes are reported as unlisted");
+});
 await s.done();

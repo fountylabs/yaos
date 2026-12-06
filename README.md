@@ -1,6 +1,6 @@
-# YAOS
+# YAOS Access
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/kavinsood/yaos/tree/main/server)
+This fork of [YAOS](https://github.com/kavinsood/yaos) syncs Obsidian vaults through a Cloudflare Access-protected Worker. Each device signs in with its system browser. See the [deployment and migration guide](./docs/access-operations.md) and [current qualification status](./docs/access-qualification.md).
 
 **A zero-terminal, real-time sync engine for Obsidian, powered by your own Cloudflare Worker.**
 
@@ -30,33 +30,18 @@ If you want the official, fully managed experience, pay for Obsidian Sync and su
 
 ## Get started
 
-YAOS has two parts: an Obsidian plugin and a small Cloudflare server you deploy to your own account. The Worker setup page walks you through the remaining steps, so you don't need to memorize this.
-
-<a href="https://youtu.be/xeS126_XK9Q">
-  <img src="https://img.youtube.com/vi/xeS126_XK9Q/maxresdefault.jpg" width="480" alt="Watch the setup walkthrough" />
-</a>
-
-**1. Deploy your server**
-Click **Deploy to Cloudflare** above. Cloudflare creates a Worker in your account.
-
-**2. Claim your server**
-Open the Worker URL. Click **Claim** to lock the server to you and generate your setup token.
-
-**3. Install the plugin**
-Install YAOS from the Obsidian Marketplace.
-
-**4. Connect your vault**
-From the claim page, open the setup link or scan the QR code. YAOS fills in the connection details automatically.
-
-That's it. Your vault is syncing.
+1. Configure the canonical HTTPS hostname in Cloudflare Access, then deploy the Worker as described in the [deployment guide](./docs/access-operations.md).
+2. Install the fork's plugin into `.obsidian/plugins/yaos-access/` and enable **YAOS Access** in Community plugins.
+3. For an existing vault, disable original YAOS and run **Import original YAOS settings**. For a new vault, use the owner setup page or enter the approved sync hostname, vault ID and YAOS token in Settings.
+4. Sign in to Cloudflare Access in each device's Obsidian settings. Check the sync status and wait for a durable receipt before switching devices.
 
 ### Sync a separate vault on the same server
 
-In an already connected vault, open **YAOS settings → Sync status → Set up a separate vault**. This generates a fresh vault ID and displays a QR code and setup links without changing the current vault.
+Ask the server operator for a separate room ID in `YAOS_VAULT_IDS`. In an already connected vault, open **YAOS settings → Sync status → Set up a separate vault** and enter that ID to generate a QR code and setup links.
 
-Create or open the new local vault in Obsidian, install YAOS there, and use the generated setup link with that vault active. Save the link to connect additional devices to that same vault; opening **Set up a separate vault** again generates another independent vault ID. Use **Pair another device** instead when you want to sync the current vault on another device.
+Open an unconfigured vault in Obsidian, install YAOS Access, and use the setup link with that vault active. Use the same room ID to connect additional devices to that vault. To pair the current vault with another device, choose **Pair another device**.
 
-Treat setup links and QR codes like passwords. Vaults have separate sync data, but share the server token; this is not per-vault access control.
+Treat setup links and QR codes like passwords. Vaults have separate sync data and share the server token. Use a separate deployment and Access policy when you need a separate authorization boundary.
 
 ## Attachments and snapshots
 
@@ -76,7 +61,7 @@ If you're building agentic workflows on top of Obsidian vaults, YAOS gives you t
 
 ## Troubleshooting
 
-**"Unauthorized" errors**: Token mismatch between plugin and server. Check both match exactly.
+**Sign-in required** means Obsidian needs an Access grant. **YAOS token rejected** means the Worker rejected the application credential. Check the settings for the current vault.
 
 **"R2 not configured"**: The server doesn't have a `YAOS_BUCKET` binding yet. See the [R2 setup video](https://youtu.be/Z7xCMEYfdFM).
 

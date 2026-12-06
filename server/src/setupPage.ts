@@ -1,6 +1,8 @@
 interface SetupPageOptions {
 	host: string;
 	deployRepo?: string;
+	accessMode?: boolean;
+	claimVaultId?: string;
 }
 
 interface RunningPageOptions {
@@ -13,6 +15,7 @@ interface RunningPageOptions {
 interface MobileSetupPageOptions {
 	host: string;
 	deployRepo?: string;
+	accessMode?: boolean;
 }
 
 function escapeHtml(value: string): string {
@@ -28,7 +31,9 @@ export function renderSetupPage(options: SetupPageOptions): string {
 	const safeHost = escapeHtml(options.host);
 
 	// Cleaned up the installation copy slightly for better reading
-	const installationStep = `<div class="step-text">
+	const installationStep = options.accessMode
+		? '<div class="step-text">Install and enable YAOS Access from the fork release.</div>'
+		: `<div class="step-text">
               In Obsidian, open <em>Settings → Community plugins</em>, search for <strong>YAOS</strong>, install it, and make sure it is <strong>enabled</strong>.
            </div>`;
 
@@ -288,7 +293,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
     }
   </style>
 </head>
-<body>
+<body data-claim-vault-id="${escapeHtml(options.claimVaultId ?? "")}">
   <main class="card">
 
     <div id="initial-view">
@@ -313,12 +318,12 @@ export function renderSetupPage(options: SetupPageOptions): string {
       <div class="flow-step">
         <div class="step-header">
           <div class="step-number">1</div>
-          <h2>Get the YAOS plugin</h2>
+          <h2>Get the ${options.accessMode ? "YAOS Access" : "YAOS"} plugin</h2>
         </div>
         ${installationStep}
         <label class="checkbox-wrapper">
           <input id="installed" type="checkbox" />
-          <span>I have installed and <strong>enabled</strong> YAOS.</span>
+          <span>I have installed and <strong>enabled</strong> ${options.accessMode ? "YAOS Access" : "YAOS"}.</span>
         </label>
       </div>
 
@@ -327,6 +332,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
           <div class="step-number">2</div>
           <h2>Connect Obsidian</h2>
         </div>
+        ${options.accessMode ? "<p>Sign in through Cloudflare Access on each device.</p>" : ""}
 
         <div class="target-actions">
           <div class="action-box">
@@ -453,16 +459,17 @@ export function renderSetupPage(options: SetupPageOptions): string {
 	    });
 
 	    claimButton.addEventListener("click", async () => {
+	      if (!window.confirm("Claim this YAOS server? Save the shared token after claiming so you can connect your devices.")) return;
 	      claimButton.disabled = true;
 	      statusEl.textContent = "Claiming server...";
 	      const token = randomToken();
-	      const vaultId = randomVaultId();
+	      const vaultId = document.body.dataset.claimVaultId || randomVaultId();
 
 	      try {
 	        const res = await fetch("/claim", {
 	          method: "POST",
-	          headers: { "Content-Type": "application/json" },
-	          body: JSON.stringify({ token, vaultId }),
+	          headers: { "Content-Type": "application/json", "X-YAOS-CSRF": "1" },
+	          body: JSON.stringify({ token, vaultId, confirmClaim: true }),
 	        });
 
         const data = await res.json().catch(() => null);
@@ -478,9 +485,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
 	        tokenInput.value = token;
 	        vaultInput.value = vaultId;
 
-	        // Deep link for local button
-	        const deepLink = "obsidian://yaos?" + new URLSearchParams({ action: "setup", host: window.location.origin, token: token, vaultId: vaultId }).toString();
-	        openBtn.href = deepLink;
+	        openBtn.href = data.obsidianUrl;
 
 	        // QR Code pointing to the trampoline page, generated locally by the Worker.
 	        renderQr(data.mobileSetupQrDataUrl);
@@ -590,12 +595,12 @@ export function renderMobileSetupPage(options: MobileSetupPageOptions): string {
 
     <a id="connect-button" class="cta" href="#" aria-disabled="true">Connect Obsidian</a>
     <div id="status" class="status">Loading setup data...</div>
-    <div class="recovery">
+    ${options.accessMode ? '<div class="recovery">Install and enable YAOS Access from the fork release, then return here.</div>' : `<div class="recovery">
       <p>Don't have YAOS installed on this phone yet?</p>
       <p style="margin-top: 6px;">1. In Obsidian, open <strong>Community plugins</strong>.</p>
       <p style="margin-top: 4px;">2. Search for <strong>YAOS</strong>, install it, and enable it.</p>
       <p style="margin-top: 4px; margin-bottom: 0;">3. Come back here and tap <strong>Connect Obsidian</strong>.</p>
-    </div>
+    </div>`}
 
 	    <details>
 	      <summary>Manual Fallback</summary>
@@ -638,14 +643,16 @@ export function renderMobileSetupPage(options: MobileSetupPageOptions): string {
 	      tokenInput.value = token;
 	      vaultInput.value = vaultId;
 
-	      const deepLink = "obsidian://yaos?" + new URLSearchParams({ action: "setup", host, token, vaultId }).toString();
+	      const deepLink = "obsidian://${options.accessMode ? "yaos-access" : "yaos"}?" + new URLSearchParams({ action: "setup", host, token, vaultId }).toString();
 	      connectBtn.href = deepLink;
 	      connectBtn.removeAttribute("aria-disabled");
 
       // Scrub the URL history to hide the token fragment immediately
       window.history.replaceState(null, "", window.location.pathname);
 
-      statusEl.textContent = "Ready. Install YAOS from Community plugins if needed, then tap Connect Obsidian.";
+      statusEl.textContent = "${options.accessMode
+			? "Install YAOS Access, then tap Connect Obsidian and sign in on this device."
+			: "Ready. Install YAOS from Community plugins if needed, then tap Connect Obsidian."}";
     }
   </script>
 </body>

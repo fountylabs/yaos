@@ -1,4 +1,6 @@
 import { type ExecFileSyncOptions, execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -48,10 +50,18 @@ try {
 	run("git", ["add", "-A"]);
 	run("git", ["commit", "-qm", "simulate older deployed server"]);
 
+	assert.throws(() => run("node", ["scripts/update-from-release.mjs"], {
+		stdio: "pipe",
+		env: { ...process.env, YAOS_RELEASE_FILE: artifactPath, YAOS_RELEASE_SHA256: "0".repeat(64) },
+	}), /SHA-256 mismatch/);
+	assert.match(read("src/version.ts"), /SERVER_VERSION = "0.1.9"/);
+	assert.equal(run("git", ["status", "--porcelain"], { encoding: "utf8", stdio: "pipe" }), "");
+
 	run("node", ["scripts/update-from-release.mjs"], {
 		env: {
 			...process.env,
 			YAOS_RELEASE_FILE: artifactPath,
+			YAOS_RELEASE_SHA256: createHash("sha256").update(readFileSync(artifactPath)).digest("hex"),
 		},
 	});
 

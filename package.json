@@ -1,6 +1,6 @@
 {
 	"name": "yaos",
-	"version": "2.1.1",
+	"version": "2.2.0",
 	"description": "A zero-terminal, real-time sync engine powered by your own Cloudflare Worker.",
 	"main": "main.js",
 	"type": "module",
@@ -13,8 +13,9 @@
 		"typecheck:qa": "tsc -noEmit -p tsconfig.qa.json",
 		"test:server-update-local": "npm run build:server-release && node --import jiti/register tests/contracts/server-update-local.ts",
 		"test:regressions": "npm run guard:no-src-js-artifacts && npm run guard:qa-isolation && npm run guard:schema-version && node tests/run-suites.mjs",
-		"test:ci": "npm run test:regressions && npm run test:integration:worker",
+		"test:ci": "npm run test:regressions && npm run test:integration:worker && npm run test:integration:access",
 		"test:integration:worker": "node --import jiti/register tests/live/run-live.ts",
+		"test:integration:access": "node --import jiti/register tests/live/access-wrangler.ts",
 		"build:harness": "node qa/obsidian-harness/esbuild.mjs production",
 		"qa:smoke-ready": "npm run build && npm run build:qa-product && npm run build:harness && node qa/controllers/run-smoke-ready.mjs",
 		"dev:harness": "node qa/obsidian-harness/esbuild.mjs",
@@ -58,18 +59,20 @@
 		"tslib": "^2.4.0",
 		"typescript": "^5.8.3",
 		"typescript-eslint": "8.35.1",
-		"ws": "8.21.3"
+		"ws": "8.23.1"
 	},
 	"dependencies": {
 		"fast-diff": "1.3.0",
-		"fflate": "^0.8.2",
-		"js-yaml": "4.3.1",
+		"fflate": "0.8.3",
+		"js-yaml": "4.3.2",
+		"lib0": "0.2.117",
 		"obsidian": "1.13.1",
 		"partyserver": "0.3.2",
 		"qrcode": "^1.5.4",
 		"y-codemirror.next": "^0.3.5",
 		"y-indexeddb": "^9.0.12",
 		"y-partyserver": "2.1.2",
+		"y-protocols": "1.0.7",
 		"yjs": "^13.6.20"
 	}
 }

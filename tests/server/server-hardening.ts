@@ -2,11 +2,26 @@ import { runSerialized, runSingleFlight } from "../../server/src/asyncConcurrenc
 import { MAX_BLOB_UPLOAD_BYTES } from "../../server/src/contracts";
 import worker from "../../server/src/index";
 import { getCapabilities } from "../../server/src/routes/auth";
-import { handleBlobRoute } from "../../server/src/routes/blobs";
+import { handleBlobUpload } from "../../server/src/routes/blobs";
 import { FakeR2Bucket, makeEnv, makeStoredConfigNamespace } from "../mocks/workerEnv.ts";
 import { sleep, suite } from "../harness.ts";
 
 const s = suite("server-hardening");
+
+s.test("blob budget includes existing objects and permits idempotent retries at quota", async () => {
+	const bucket = new FakeR2Bucket();
+	const bytes = new Uint8Array([1, 2, 3]);
+	const hash = await sha256Hex(bytes);
+	for (let i = 0; i < 4000; i++) {
+		bucket.objects.set(`v1/vault/blobs/${i.toString(16).padStart(64, "0")}`, bytes);
+	}
+	const upload = () => handleBlobUpload(makeEnv({ YAOS_BUCKET: bucket }), "vault", hash,
+		new Request("https://internal/__yaos/blob-upload", { method: "POST", body: bytes }), json);
+	s.check((await upload()).status === 507, "a new blob is rejected at the existing object limit");
+	bucket.objects.set(`v1/vault/blobs/${hash}`, bytes);
+	s.check((await upload()).status === 204, "the same blob can be retried at quota");
+	s.check(bucket.puts.length === 0, "neither request writes the bucket");
+});
 
 function json(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), {
@@ -124,14 +139,14 @@ s.section("Test 4: blob uploads reject poisoned content-addressed keys");
 	const env = makeEnv({ YAOS_BUCKET: bucket });
 	const body = new TextEncoder().encode("not the bytes for this hash");
 	const wrongHash = "0".repeat(64);
-	const res = await handleBlobRoute(
+	const res = await handleBlobUpload(
 		env,
 		"vault",
+		wrongHash,
 		new Request(`https://example.test/vault/vault/blobs/${wrongHash}`, {
 			method: "PUT",
 			body,
 		}),
-		[wrongHash],
 		json,
 	);
 	s.check(res.status === 400, "blob upload with mismatched body hash is rejected");
@@ -145,15 +160,15 @@ s.section("Test 5: blob uploads reject oversized Content-Length before R2 writes
 	const env = makeEnv({ YAOS_BUCKET: bucket });
 	const body = new TextEncoder().encode("small body");
 	const hash = await sha256Hex(body);
-	const res = await handleBlobRoute(
+	const res = await handleBlobUpload(
 		env,
 		"vault",
+		hash,
 		new Request(`https://example.test/vault/vault/blobs/${hash}`, {
 			method: "PUT",
 			headers: { "Content-Length": String(11 * 1024 * 1024) },
 			body,
 		}),
-		[hash],
 		json,
 	);
 	s.check(res.status === 413, "blob upload with oversized Content-Length is rejected");
@@ -173,14 +188,14 @@ s.section("Test 6: blob uploads accept bytes whose body matches the address");
 	const env = makeEnv({ YAOS_BUCKET: bucket });
 	const body = new TextEncoder().encode("correct content-addressed bytes");
 	const hash = await sha256Hex(body);
-	const res = await handleBlobRoute(
+	const res = await handleBlobUpload(
 		env,
 		"vault",
+		hash,
 		new Request(`https://example.test/vault/vault/blobs/${hash}`, {
 			method: "PUT",
 			body,
 		}),
-		[hash],
 		json,
 	);
 	s.check(res.status === 204, "blob upload with matching body hash is accepted");
@@ -195,34 +210,23 @@ s.section("Test 7: blob uploads reject malformed Content-Length");
 	const env = makeEnv({ YAOS_BUCKET: bucket });
 	const body = new TextEncoder().encode("small body");
 	const hash = await sha256Hex(body);
-	const res = await handleBlobRoute(
+	const res = await handleBlobUpload(
 		env,
 		"vault",
+		hash,
 		new Request(`https://example.test/vault/vault/blobs/${hash}`, {
 			method: "PUT",
 			headers: { "Content-Length": "not-a-number" },
 			body,
 		}),
-		[hash],
 		json,
 	);
 	s.check(res.status === 400, "blob upload with malformed Content-Length is rejected");
 	s.check(putCalls === 0, "malformed Content-Length upload is not written to R2");
 }
 
-s.section("Test 7b: blob uploads reject oversized body when Content-Length header is absent (post-buffer fallback)");
+s.section("Test 7b: blob uploads reject oversized body when Content-Length header is absent (bounded stream)");
 {
-	// When Content-Length is absent the pre-check at blobs.ts:114 is not
-	// reachable — parseContentLength returns kind:"missing" and falls through.
-	// The Worker must buffer the full body via arrayBuffer() before the
-	// post-buffer size check at blobs.ts:124 can fire.  This is a Cloudflare
-	// Workers platform constraint: there is no application-level streaming
-	// hook that would let us abort an in-flight body read mid-stream.
-	//
-	// This test documents and locks that fallback behaviour: oversized bodies
-	// are still rejected with 413 and never written to R2, but only after
-	// buffering.  A client that omits Content-Length causes the Worker to pay
-	// the full memory cost of the request body before the rejection occurs.
 	let putCalls = 0;
 	const bucket = new FakeR2Bucket({ onPut: () => { putCalls++; } });
 	const env = makeEnv({ YAOS_BUCKET: bucket });
@@ -234,17 +238,15 @@ s.section("Test 7b: blob uploads reject oversized body when Content-Length heade
 	// it will not be validated for content-address correctness because the
 	// handler returns early on the size check.
 	const placeholderHash = "a".repeat(64);
-	const res = await handleBlobRoute(
+	const res = await handleBlobUpload(
 		env,
 		"vault",
+		placeholderHash,
 		new Request(`https://example.test/vault/vault/blobs/${placeholderHash}`, {
 			method: "PUT",
-			// Deliberately no Content-Length header — exercises the post-buffer
-			// fallback path.  The Node.js Request constructor does not
-			// automatically populate Content-Length for buffered bodies.
+			// The Node Request constructor leaves Content-Length unset here.
 			body: oversizedBody,
 		}),
-		[placeholderHash],
 		json,
 	);
 	s.check(res.status === 413, "blob upload without Content-Length but oversized body is rejected 413");
@@ -270,8 +272,8 @@ s.section("Test 8: public capabilities do not expose private update metadata");
 
 	const privateCaps = getCapabilities(auth, env, config, { includePrivateUpdateMetadata: true });
 	s.check(privateCaps.updateProvider === "github", "authenticated capabilities include update provider");
-	s.check(privateCaps.updateRepoUrl === "https://github.com/private/fork", "authenticated capabilities include update repo URL");
-	s.check(privateCaps.updateRepoBranch === "secret-branch", "authenticated capabilities include update repo branch");
+	s.check(privateCaps.updateRepoUrl === null, "authenticated capabilities omit update repo URL");
+	s.check(privateCaps.updateRepoBranch === null, "authenticated capabilities omit update repo branch");
 }
 
 s.section("Test 9: /api/capabilities route splits public and authenticated metadata");
@@ -309,8 +311,8 @@ s.section("Test 9: /api/capabilities route splits public and authenticated metad
 	const privateCaps = await privateRes.json() as Record<string, unknown>;
 	s.check(privateRes.status === 200, "authenticated capabilities route returns 200");
 	s.check(privateCaps.updateProvider === "github", "authenticated capabilities route includes update provider");
-	s.check(privateCaps.updateRepoUrl === "https://github.com/private/fork", "authenticated capabilities route includes update repo URL");
-	s.check(privateCaps.updateRepoBranch === "secret-branch", "authenticated capabilities route includes update repo branch");
+	s.check(privateCaps.updateRepoUrl === null, "authenticated capabilities route omits update repo URL");
+	s.check(privateCaps.updateRepoBranch === null, "authenticated capabilities route omits update repo branch");
 	s.check(privateCaps.maxBlobUploadBytes === MAX_BLOB_UPLOAD_BYTES, "capabilities route exposes max blob upload bytes");
 }
 await s.done();

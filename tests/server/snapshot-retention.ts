@@ -27,12 +27,15 @@ import {
 	computeFullUpdateHash,
 	computeStructureHash,
 	computeStateVectorHash,
+	createSnapshot,
 	DEFAULT_RETENTION,
 	roughWeekKey,
+	snapshotPrefix,
 	type SnapshotIndex,
 	type RetentionPolicy,
 } from "../../server/src/snapshot";
 import { suite } from "../harness.ts";
+import { FakeR2Bucket } from "../mocks/workerEnv.ts";
 
 // -------------------------------------------------------------------
 // Test helpers
@@ -441,6 +444,51 @@ async function main(): Promise<void> {
 	await test14_roughWeekKeyAndListingExclusion();
 	await testMapDelete();
 	await testRetentionOnlyDaily();
+
+	s.section("Daily snapshots recover capacity through retention");
+	const vaultId = "test-vault";
+	const bucket = new FakeR2Bucket();
+	const expiredAt = "2000-01-01T00:00:00Z";
+	const pinnedAt = "2000-01-02T00:00:00Z";
+	const datedId = (date: string) => `${Date.parse(date).toString(36)}-aabbccdd`;
+	const old = { ...makeSnapshot(datedId(expiredAt), expiredAt), vaultId };
+	const pinned = { ...makeSnapshot(datedId(pinnedAt), pinnedAt, { reason: "manual", pinned: true }), vaultId };
+	const oldPrefix = snapshotPrefix(vaultId, old.day, old.snapshotId);
+	const pinnedPrefix = snapshotPrefix(vaultId, pinned.day, pinned.snapshotId);
+	for (const [index, prefix] of [[old, oldPrefix], [pinned, pinnedPrefix]] as const) {
+		await bucket.put(`${prefix}/index.json`, JSON.stringify(index));
+		await bucket.put(`${prefix}/crdt.bin.gz`, "fixture");
+	}
+	for (let i = 0; i < 507; i++) {
+		bucket.objects.set(`v1/${vaultId}/snapshots/fixture-${i}`, new Uint8Array());
+	}
+	const doc = new Y.Doc();
+	try {
+		const created = await createSnapshot(doc, vaultId, bucket, { reason: "daily" });
+		s.check(bucket.objects.has(`${snapshotPrefix(vaultId, created.day, created.snapshotId)}/crdt.bin.gz`), "daily payload is written after reclaiming capacity");
+		s.check(!bucket.objects.has(`${oldPrefix}/index.json`), "expired snapshot is pruned");
+		s.check(bucket.objects.has(`${pinnedPrefix}/index.json`), "pinned snapshot is retained");
+		s.check(bucket.objects.size <= 512, "snapshot inventory remains within quota");
+	} finally {
+		doc.destroy();
+	}
+
+	s.section("Manual snapshot quota leaves room for automatic backups");
+	const reservedBucket = new FakeR2Bucket();
+	for (let i = 0; i < 446; i++) {
+		reservedBucket.objects.set(`v1/${vaultId}/snapshots/fixture-${i}`, new Uint8Array());
+	}
+	const reservedDoc = new Y.Doc();
+	try {
+		const error = await createSnapshot(reservedDoc, vaultId, reservedBucket, { reason: "manual" })
+			.then(() => null, (failure: unknown) => failure);
+		s.check(error instanceof Error && error.constructor.name === "SnapshotQuotaError", "manual creation respects the recovery reserve");
+		s.check(reservedBucket.puts.length === 0, "rejected snapshot allocates no objects");
+		const daily = await createSnapshot(reservedDoc, vaultId, reservedBucket);
+		s.check(daily.reason === "daily", "automatic backup can use the reserve");
+	} finally {
+		reservedDoc.destroy();
+	}
 }
 
 // A rejection from main() propagates as a top-level failure: node prints the

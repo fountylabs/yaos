@@ -20,7 +20,7 @@ export class RecoveryKitModal extends Modal {
 
 		const warningBody = warning.createDiv({ cls: "callout-content" });
 		warningBody.createEl("p", {
-			text: "Save this somewhere safe, like a password manager. If you lose all your devices, you will need this exact vault ID and token to recover your notes from your server.",
+			text: "Save this in a password manager. Recovering this vault requires its server details, shared YAOS token, and a fresh Cloudflare Access sign-in.",
 		});
 
 		const textArea = contentEl.createEl("textarea", { cls: "yaos-settings-modal-textarea" });

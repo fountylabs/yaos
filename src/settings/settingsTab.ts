@@ -3,19 +3,22 @@ import {
 	Notice,
 	Plugin,
 	PluginSettingTab,
+	type Setting,
 	type SettingDefinition,
 	type SettingDefinitionItem,
 } from "obsidian";
-import { PairDeviceModal } from "./PairDeviceModal";
+import { PairDeviceModal, PairSeparateVaultModal } from "./PairDeviceModal";
 import { RecoveryKitModal } from "./RecoveryKitModal";
+import type { AccessState } from "../auth/accessAuth";
+import { httpsOrigin } from "../auth/accessProvider";
+import { YAOS_RELEASES_URL } from "../runtime/capabilityUpdateService";
 import {
 	attachmentSizeCapKB,
-	generateVaultId,
 	type ExternalEditPolicy,
 	type VaultSyncSettings,
 } from "./settingsStore";
 
-type SettingsAuthMode = "env" | "claim" | "unclaimed" | "unknown";
+type SettingsAuthMode = "env" | "claim" | "unclaimed" | "access-plus-yaos" | "unknown";
 type SettingsStatusState = "disconnected" | "loading" | "syncing" | "connected" | "offline" | "error" | "unauthorized";
 
 type DeclarativeSettingKey =
@@ -28,9 +31,9 @@ type DeclarativeSettingKey =
 	| "showRemoteCursors"
 	| "host"
 	| "token"
+	| "accessIssuer"
+	| "accessClientId"
 	| "vaultId"
-	| "updateRepoUrl"
-	| "updateRepoBranch"
 	| "externalEditPolicy"
 	| "frontmatterGuardEnabled"
 	| "debug";
@@ -42,9 +45,6 @@ interface SettingsUpdateState {
 	pluginVersion: string;
 	latestPluginVersion: string | null;
 	pluginUpdateRecommended: boolean;
-	updateRepoUrl: string | null;
-	updateActionUrl: string | null;
-	updateBootstrapUrl: string | null;
 	legacyServerDetected: boolean;
 	pluginCompatibilityWarning: string | null;
 }
@@ -63,27 +63,26 @@ export interface VaultSyncSettingsHost {
 	buildSetupDeepLink(vaultId?: string): string | null;
 	buildMobileSetupUrl(vaultId?: string): string | null;
 	buildRecoveryKitText(): string | null;
+	getAccessState?(): AccessState;
+	beginAccessSignIn?(): Promise<void>;
+	cancelAccessSignIn?(): void;
+	signOutOfAccess?(): Promise<void>;
 }
 
-const CLOUDFLARE_DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/kavinsood/yaos/tree/main/server";
 const ATTACHMENT_SETUP_VIDEO_URL = "https://youtu.be/Z7xCMEYfdFM";
+const ACCESS_OPERATIONS_URL = "https://github.com/fountylabs/yaos/blob/main/docs/operations.md";
+const ACCESS_LABELS: Record<AccessState, string> = {
+	not_configured: "Configure the sync server and its Access issuer in Manual connection.",
+	sign_in_required: "Sign in on this device to sync.",
+	authorizing: "Finish signing in in your browser.",
+	signed_in: "This device has an Access session.",
+	refreshing: "Renewing the Access session.",
+};
 const EXTERNAL_EDIT_OPTIONS: Record<ExternalEditPolicy, string> = {
 	always: "Always import",
 	"closed-only": "Only when file is closed",
 	never: "Never import",
 };
-
-function isInsecureRemoteHost(host: string): boolean {
-	if (!host) return false;
-	try {
-		const url = new URL(host);
-		if (url.protocol !== "http:") return false;
-		const hostname = url.hostname;
-		return hostname !== "localhost" && hostname !== "127.0.0.1" && hostname !== "[::1]";
-	} catch {
-		return false;
-	}
-}
 
 function shortenMiddle(value: string, maxLength = 36): string {
 	if (value.length <= maxLength) return value;
@@ -117,6 +116,8 @@ function isExternalEditPolicy(value: string): value is ExternalEditPolicy {
 }
 
 export class VaultSyncSettingTab extends PluginSettingTab {
+	private syncStatusRow: Setting | undefined;
+
 	constructor(
 		app: App,
 		plugin: Plugin,
@@ -125,13 +126,39 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 		super(app, plugin);
 	}
 
+	refreshSyncStatus(): void {
+		this.syncStatusRow?.setDesc(this.host.getSettingsStatusSummary().label);
+	}
+
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		const setupIncomplete = !this.host.settings.host || !this.host.settings.token;
 		const attachmentsAvailable = this.host.serverSupportsAttachments;
 		const attachmentCapKB = attachmentSizeCapKB(this.host.serverMaxBlobUploadBytes);
-		const syncStatus = this.host.getSettingsStatusSummary();
 		const updateState = this.host.getUpdateState();
 		const definitions: SettingDefinitionItem[] = [];
+		const access = this.host.getAccessState?.() ?? "not_configured";
+		definitions.push({
+			type: "group",
+			heading: "Cloudflare Access",
+			items: [
+				{ name: "Access session", desc: ACCESS_LABELS[access] },
+				{
+					name: "Sign in with Cloudflare Access",
+					visible: () => access === "sign_in_required",
+					action: async () => { await this.host.beginAccessSignIn?.(); this.update(); },
+				},
+				{
+					name: "Cancel sign-in",
+					visible: () => access === "authorizing",
+					action: () => { this.host.cancelAccessSignIn?.(); this.update(); },
+				},
+				{
+					name: "Sign out of Cloudflare Access",
+					visible: () => access === "signed_in" || access === "refreshing",
+					action: async () => { await this.host.signOutOfAccess?.(); this.update(); },
+				},
+			],
+		});
 
 		if (setupIncomplete) {
 			definitions.push({
@@ -140,18 +167,26 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: "Setup required",
-						desc: "Deploy and claim a free sync server, then open its setup link to configure Yaos.",
+						desc: "Open your Access-protected YAOS setup link or enter the HTTPS server and sync token in Manual connection.",
 					},
 					{
-						name: "Deploy your server",
-						desc: "Open the one-click Cloudflare deployment page.",
-						action: () => this.openUrl(CLOUDFLARE_DEPLOY_URL),
+						name: "Cloudflare Access setup guide",
+						action: () => this.openUrl(ACCESS_OPERATIONS_URL),
 					},
 				],
 			});
 		} else {
 			const statusItems: SettingDefinition[] = [
-				{ name: "Status", desc: syncStatus.label },
+				{
+					name: "Status",
+					render: (row) => {
+						this.syncStatusRow = row;
+						this.refreshSyncStatus();
+						return () => {
+							if (this.syncStatusRow === row) this.syncStatusRow = undefined;
+						};
+					},
+				},
 				{ name: "Server", desc: this.host.settings.host },
 				{ name: "Vault", desc: shortenMiddle(this.host.settings.vaultId || "Not set") },
 				{ name: "This device", desc: this.host.settings.deviceName || "Unnamed" },
@@ -162,8 +197,8 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				},
 				{
 					name: "Set up a separate vault",
-					desc: "Generate a QR code and links for a new, independent vault on this server. This vault stays unchanged.",
-					action: () => this.openPairing(true),
+					desc: "Pair a separate Obsidian vault with a room ID approved on the server.",
+					action: () => new PairSeparateVaultModal(this.app, this.host.settings.vaultId, (id) => this.openPairing(id)).open(),
 				},
 				{
 					name: "Back up connection details",
@@ -183,7 +218,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				{ name: "Latest server", desc: updateState.latestServerVersion ?? "Unknown" },
 				{ name: "Plugin version", desc: updateState.pluginVersion },
 				{ name: "Latest plugin", desc: updateState.latestPluginVersion ?? "Unknown" },
-				{ name: "Update path", desc: updateState.updateRepoUrl ?? "Not configured" },
 				{ name: "Update status", desc: updateSummary },
 				{
 					name: "Compatibility warning",
@@ -201,16 +235,9 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 					action: () => { void this.refreshUpdateInformation(); },
 				},
 				{
-					name: "Open update action",
-					desc: "Open the deployment repository's update workflow.",
-					visible: () => this.host.getUpdateState().updateActionUrl !== null,
-					action: () => this.openCurrentUpdateAction(),
-				},
-				{
-					name: "Initialize updater",
-					desc: "Create the deployment repository's update workflow.",
-					visible: () => this.host.getUpdateState().updateBootstrapUrl !== null,
-					action: () => this.openCurrentUpdaterBootstrap(),
+					name: "Open YAOS releases",
+					desc: "Find release artifacts and manual upgrade instructions.",
+					action: () => this.openUrl(YAOS_RELEASES_URL),
 				},
 			];
 			definitions.push({ type: "group", heading: "Updates", items: updateItems });
@@ -337,13 +364,18 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: "Server URL",
-						desc: "Usually filled automatically by the setup flow.",
+						desc: "Enter the canonical HTTPS sync origin.",
 						control: { type: "text", key: "host", placeholder: "Paste the server URL" },
 					},
 					{
-						name: "Unencrypted connection",
-						desc: "This remote connection sends the sync token in plaintext. Use HTTPS for production.",
-						visible: () => isInsecureRemoteHost(this.host.settings.host),
+						name: "Cloudflare Access issuer",
+						desc: "Enter the trusted HTTPS issuer provided by your Access administrator.",
+						control: { type: "text", key: "accessIssuer", placeholder: "https://team.cloudflareaccess.com" },
+					},
+					{
+						name: "OAuth public client ID",
+						desc: "Leave blank if your Access application supports dynamic registration.",
+						control: { type: "text", key: "accessClientId", placeholder: "Optional public client ID" },
 					},
 					{
 						name: "Sync token",
@@ -355,22 +387,12 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			{
 				type: "page",
 				name: "Advanced",
-				desc: "Vault identity, deployment metadata, external edits, safety, and diagnostics.",
+				desc: "Vault identity, external edits, safety, and diagnostics.",
 				items: [
 					{
 						name: "Vault ID",
 						desc: "Devices syncing the same vault must use exactly the same vault ID.",
 						control: { type: "text", key: "vaultId", placeholder: "Generated automatically" },
-					},
-					{
-						name: "Deployment repository URL",
-						desc: "Optional. The provider is inferred from this URL.",
-						control: { type: "text", key: "updateRepoUrl", placeholder: "Paste the GitHub or GitLab repository URL" },
-					},
-					{
-						name: "Deployment default branch",
-						desc: "Used for GitLab pipeline links and provider-native update helpers.",
-						control: { type: "text", key: "updateRepoBranch", placeholder: "main" },
 					},
 					{
 						name: "Edits from other apps",
@@ -410,9 +432,9 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			case "showRemoteCursors": return this.host.settings.showRemoteCursors;
 			case "host": return this.host.settings.host;
 			case "token": return this.host.settings.token;
+			case "accessIssuer": return this.host.settings.accessIssuer;
+			case "accessClientId": return this.host.settings.accessClientId;
 			case "vaultId": return this.host.settings.vaultId;
-			case "updateRepoUrl": return this.host.settings.updateRepoUrl;
-			case "updateRepoBranch": return this.host.settings.updateRepoBranch;
 			case "externalEditPolicy": return this.host.settings.externalEditPolicy;
 			case "frontmatterGuardEnabled": return this.host.settings.frontmatterGuardEnabled;
 			case "debug": return this.host.settings.debug;
@@ -469,7 +491,22 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				}, "settings:remote-cursors");
 				return;
 			case "host":
-				await this.host.updateSettings((settings) => { settings.host = expectStringValue(key, value).trim(); }, "settings:host");
+			case "accessIssuer": {
+				const candidate = expectStringValue(key, value).trim();
+				let origin = "";
+				if (candidate) {
+					try { origin = httpsOrigin(candidate); }
+					catch { new Notice("Enter an HTTPS origin without a path."); return; }
+				}
+				await this.host.updateSettings((settings) => {
+					if (key === "host") settings.host = origin;
+					else settings.accessIssuer = origin;
+				}, `settings:${key}`);
+				this.update();
+				return;
+			}
+			case "accessClientId":
+				await this.host.updateSettings((settings) => { settings.accessClientId = expectStringValue(key, value).trim(); }, "settings:access-client-id");
 				this.update();
 				return;
 			case "token":
@@ -479,14 +516,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			case "vaultId":
 				await this.host.updateSettings((settings) => { settings.vaultId = expectStringValue(key, value).trim(); }, "settings:vault-id");
 				this.update();
-				return;
-			case "updateRepoUrl":
-				await this.host.updateSettings((settings) => { settings.updateRepoUrl = expectStringValue(key, value).trim(); }, "settings:update-repo-url");
-				return;
-			case "updateRepoBranch":
-				await this.host.updateSettings((settings) => {
-					settings.updateRepoBranch = expectStringValue(key, value).trim() || "main";
-				}, "settings:update-repo-branch");
 				return;
 			case "externalEditPolicy": {
 				const nextValue = expectStringValue(key, value);
@@ -515,13 +544,14 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				return "Leave blank until you claim the server, then use its setup link.";
 			case "env":
 				return "Must match the SYNC_TOKEN configured on the server.";
+			case "access-plus-yaos":
+				return "The shared YAOS token is required alongside your Cloudflare Access session.";
 			default:
 				return "Usually filled automatically by the setup link after you claim the server.";
 		}
 	}
 
-	private openPairing(separateVault = false): void {
-		const vaultId = separateVault ? generateVaultId() : undefined;
+	private openPairing(vaultId?: string): void {
 		const deepLink = this.host.buildSetupDeepLink(vaultId);
 		const mobileUrl = this.host.buildMobileSetupUrl(vaultId);
 		if (!deepLink || !mobileUrl) {
@@ -550,16 +580,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 		await this.host.refreshServerCapabilities("settings-attachment-refresh");
 		await this.host.refreshAttachmentSyncRuntime("capability-refresh");
 		this.update();
-	}
-
-	private openCurrentUpdateAction(): void {
-		const url = this.host.getUpdateState().updateActionUrl;
-		if (url) this.openUrl(url);
-	}
-
-	private openCurrentUpdaterBootstrap(): void {
-		const url = this.host.getUpdateState().updateBootstrapUrl;
-		if (url) this.openUrl(url);
 	}
 
 	private openUrl(url: string): void {

@@ -1,0 +1,26 @@
+{
+  "name": "YAOS Access staging",
+  "type": "self_hosted",
+  "domain": "staging-sync.example.com",
+  "options_preflight_bypass": false,
+  "cors_headers": {
+    "allowed_origins": [],
+    "allowed_methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    "allowed_headers": ["Authorization", "X-YAOS-Token", "Content-Type", "Accept"],
+    "allow_credentials": false,
+    "max_age": 300
+  },
+  "oauth_configuration": {
+    "enabled": true,
+    "dynamic_client_registration": {
+      "enabled": true,
+      "allow_any_on_localhost": false,
+      "allow_any_on_loopback": false,
+      "allowed_uris": ["obsidian://yaos-access-callback"]
+    },
+    "grant": {
+      "access_token_lifetime": "15m",
+      "session_duration": "720h"
+    }
+  }
+}

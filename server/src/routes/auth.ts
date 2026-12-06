@@ -10,6 +10,10 @@ import {
 import { json } from "./http";
 import type { AuthState, AuthStateCached, Env, UpdateProvider } from "./types";
 import { MAX_BLOB_UPLOAD_BYTES } from "../contracts";
+import { ACCESS_AUTH_MODE } from "./access";
+import { ACCESS_SYNC_VERSION, MAX_WAIT_MS } from "../shared/accessExchange";
+import { MAX_ROOM_STATE_BYTES } from "../shared/documentLimits";
+import { BodyLimitError, readBoundedJson } from "../shared/boundedBody";
 
 export function getHttpAuthToken(req: Request): string | null {
 	const auth = req.headers.get("Authorization");
@@ -18,10 +22,10 @@ export function getHttpAuthToken(req: Request): string | null {
 	return token || null;
 }
 
-export function getSocketAuthToken(req: Request): string | null {
-	const headerToken = getHttpAuthToken(req);
-	if (headerToken) return headerToken;
-	return new URL(req.url).searchParams.get("token");
+export function getYaosToken(req: Request, env: Env): string | null {
+	return env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE
+		? (req.headers.get("X-YAOS-Token")?.trim() || null)
+		: getHttpAuthToken(req);
 }
 
 async function hashToken(token: string): Promise<string> {
@@ -197,11 +201,12 @@ export interface AuthRejection {
  */
 export async function rejectUnauthorizedVaultRequest(
 	req: Request,
-	_env: unknown,
+	env: Env,
 	authState: AuthState,
 	_vaultId: string,
 ): Promise<AuthRejection | null> {
-	const token = getHttpAuthToken(req);
+	const accessMode = env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE;
+	const token = getYaosToken(req, env);
 	if (!authState.claimed) {
 		return { response: json({ error: "unclaimed" }, 503), reason: "unclaimed" };
 	}
@@ -209,12 +214,15 @@ export async function rejectUnauthorizedVaultRequest(
 		return { response: json({ error: "server_misconfigured" }, 503), reason: "server_misconfigured" };
 	}
 	if (!(await isAuthorized(authState, token))) {
-		return { response: json({ error: "unauthorized" }, 401), reason: "unauthorized" };
+		return {
+			response: json({ error: accessMode ? "yaos_token_rejected" : "unauthorized" }, accessMode ? 403 : 401),
+			reason: "unauthorized",
+		};
 	}
 	return null;
 }
 
-function buildObsidianSetupUrl(host: string, token: string, vaultId?: string): string {
+function buildObsidianSetupUrl(host: string, token: string, vaultId: string, accessMode: boolean): string {
 	const params = new URLSearchParams({
 		action: "setup",
 		host,
@@ -223,7 +231,7 @@ function buildObsidianSetupUrl(host: string, token: string, vaultId?: string): s
 	if (vaultId) {
 		params.set("vaultId", vaultId);
 	}
-	return `obsidian://yaos?${params.toString()}`;
+	return `obsidian://${accessMode ? "yaos-access" : "yaos"}?${params.toString()}`;
 }
 
 export function getCapabilities(
@@ -233,7 +241,9 @@ export function getCapabilities(
 	options: { includePrivateUpdateMetadata?: boolean } = {},
 ): {
 	claimed: boolean;
-	authMode: "env" | "claim" | "unclaimed";
+	authMode: "env" | "claim" | "unclaimed" | typeof ACCESS_AUTH_MODE;
+	applicationAuthMode?: AuthState["mode"];
+	httpSync?: { protocolVersion: 1; maxUpdateBytes: number; maxWaitMs: number };
 	attachments: boolean;
 	snapshots: boolean;
 	maxBlobUploadBytes: number;
@@ -247,45 +257,57 @@ export function getCapabilities(
 	updateRepoBranch: string | null;
 } {
 	const bucketEnabled = supportsBuckets(env);
+	const accessMode = env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE;
 	return {
 		claimed: auth.claimed,
-		authMode: auth.mode,
+		authMode: accessMode ? ACCESS_AUTH_MODE : auth.mode,
+		...(accessMode && {
+			applicationAuthMode: auth.mode,
+			httpSync: { protocolVersion: ACCESS_SYNC_VERSION, maxUpdateBytes: MAX_ROOM_STATE_BYTES, maxWaitMs: MAX_WAIT_MS },
+		}),
 		attachments: bucketEnabled,
 		snapshots: bucketEnabled,
 		maxBlobUploadBytes: MAX_BLOB_UPLOAD_BYTES,
-		socketTicketAuth: true,
+		socketTicketAuth: !accessMode,
 		serverVersion: SERVER_VERSION,
-		minPluginVersion: SERVER_MIN_PLUGIN_VERSION,
+		minPluginVersion: accessMode ? SERVER_MIN_PLUGIN_VERSION : null,
 		recommendedPluginVersion: SERVER_RECOMMENDED_PLUGIN_VERSION,
 		schemaVersion: SERVER_SCHEMA_VERSION,
 		updateProvider: options.includePrivateUpdateMetadata ? (config?.updateProvider ?? null) : null,
-		updateRepoUrl: options.includePrivateUpdateMetadata ? (config?.updateRepoUrl ?? null) : null,
-		updateRepoBranch: options.includePrivateUpdateMetadata ? (config?.updateRepoBranch ?? null) : null,
+		updateRepoUrl: null,
+		updateRepoBranch: null,
 	};
 }
 
-export async function handleClaimRoute(req: Request, env: Env, authState: AuthState): Promise<Response> {
+export async function handleClaimRoute(req: Request, env: Env, authState: AuthState, allowedRooms?: string[]): Promise<Response> {
 	const url = new URL(req.url);
+	const accessMode = env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE;
 	if (authState.claimed) {
 		return json({ error: "already_claimed" }, 403);
 	}
 
-	let body: { token?: string; vaultId?: string } = {};
+	let body: { token?: string; vaultId?: string; confirmClaim?: boolean } = {};
 	try {
-		body = await req.json();
-	} catch {
-		return json({ error: "invalid json" }, 400);
+		body = await readBoundedJson(req, 4096) as typeof body;
+	} catch (error) {
+		if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
+		return json({ error: accessMode ? "invalid_request" : "invalid json" }, 400);
 	}
 
-	if (typeof body.token !== "string" || body.token.trim().length < 32) {
-		return json({ error: "invalid token" }, 400);
+	if (!body || typeof body.token !== "string" || body.token.trim().length < 32) {
+		return json({ error: accessMode ? "invalid_request" : "invalid token" }, 400);
 	}
-	if (body.vaultId !== undefined && (typeof body.vaultId !== "string" || body.vaultId.trim().length < 8)) {
-		return json({ error: "invalid vaultId" }, 400);
+	if (accessMode && body.confirmClaim !== true) return json({ error: "claim_confirmation_required" }, 400);
+	if (body.vaultId !== undefined && (typeof body.vaultId !== "string" || (!allowedRooms && body.vaultId.trim().length < 8))) {
+		return json({ error: accessMode ? "invalid_request" : "invalid vaultId" }, 400);
 	}
 
 	const token = body.token.trim();
 	const vaultId = typeof body.vaultId === "string" ? body.vaultId.trim() : "";
+	if (allowedRooms && !allowedRooms.includes(vaultId)) {
+		return allowedRooms.length === 0 ? json({ error: "room_allowlist_required" }, 503)
+			: json({ error: "room_not_allowed" }, 403);
+	}
 	let mobileSetupQrDataUrl: string;
 	try {
 		// Render before the durable claim write. A renderer failure must not leave
@@ -294,7 +316,7 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 			buildMobileSetupUrl(url.origin, token, vaultId),
 		);
 	} catch {
-		return json({ error: "setup QR generation failed" }, 500);
+		return json({ error: accessMode ? "storage_unavailable" : "setup QR generation failed" }, 500);
 	}
 
 	const tokenHash = await hashToken(token);
@@ -316,7 +338,7 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 	return json({
 		ok: true,
 		host: url.origin,
-		obsidianUrl: buildObsidianSetupUrl(url.origin, token, vaultId || undefined),
+		obsidianUrl: buildObsidianSetupUrl(url.origin, token, vaultId, accessMode),
 		mobileSetupQrDataUrl,
 		capabilities: getCapabilities(
 			{ mode: "claim", claimed: true, tokenHash },
@@ -328,7 +350,8 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 }
 
 export async function handleUpdateMetadataRoute(req: Request, env: Env, authState: AuthState): Promise<Response> {
-	const token = getHttpAuthToken(req);
+	const accessMode = env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE;
+	const token = getYaosToken(req, env);
 	if (!authState.claimed) {
 		return json({ error: "unclaimed" }, 503);
 	}
@@ -336,7 +359,7 @@ export async function handleUpdateMetadataRoute(req: Request, env: Env, authStat
 		return json({ error: "server_misconfigured" }, 503);
 	}
 	if (!(await isAuthorized(authState, token))) {
-		return json({ error: "unauthorized" }, 401);
+		return json({ error: accessMode ? "yaos_token_rejected" : "unauthorized" }, accessMode ? 403 : 401);
 	}
 
 	let body: {
@@ -345,9 +368,11 @@ export async function handleUpdateMetadataRoute(req: Request, env: Env, authStat
 		updateRepoBranch?: unknown;
 	} = {};
 	try {
-		body = await req.json();
-	} catch {
-		return json({ error: "invalid json" }, 400);
+		body = await readBoundedJson(req, 8192) as typeof body;
+		if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Invalid metadata");
+	} catch (error) {
+		if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
+		return json({ error: accessMode ? "invalid_request" : "invalid json" }, 400);
 	}
 
 	let updatedConfig: StoredServerConfig;
@@ -360,7 +385,8 @@ export async function handleUpdateMetadataRoute(req: Request, env: Env, authStat
 			: message.includes("(400)")
 				? 400
 				: 500;
-		return json({ error: message }, status);
+		const code = status === 400 ? "invalid_request" : status === 403 ? "permission_denied" : "storage_unavailable";
+		return json({ error: accessMode ? code : message }, status);
 	}
 	// Invalidate cache so the next request sees the updated metadata immediately.
 	invalidateStoredServerConfigCache();

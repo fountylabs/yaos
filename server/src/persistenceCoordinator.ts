@@ -24,6 +24,7 @@ function randomEpochId(): string {
 
 /** Storage interface implemented by SqlDocStore, the one document store. */
 export interface DocStore {
+	confirmCommit?(): Promise<void>;
 	appendUpdate(update: Uint8Array): Promise<DocStoreJournalStats | null> | DocStoreJournalStats | null;
 	rewriteCheckpoint(update: Uint8Array, stateVector?: Uint8Array): Promise<void> | void;
 	getJournalStats(): Promise<DocStoreJournalStats> | DocStoreJournalStats;
@@ -213,9 +214,13 @@ export class PersistenceCoordinator {
 	 * recomputed delta an update stream cannot heal a hole in itself.
 	 */
 	private pendingUpdates: Uint8Array[] = [];
+	appliedRevision = 0;
+	committedRevision = 0;
+	onCommit?: () => void;
 
 	/** Bound so it can be detached in dispose(). */
 	private readonly onDocumentUpdate = (update: Uint8Array): void => {
+		this.appliedRevision++;
 		this.pendingUpdates.push(update);
 		this.dirty = true;
 		this.health.dirty = true;
@@ -334,6 +339,7 @@ export class PersistenceCoordinator {
 			// events, and replaying them into the journal would re-append content
 			// the snapshot already holds.
 			this.pendingUpdates = [];
+			this.committedRevision = this.appliedRevision;
 			this.dirty = false;
 			this.health.dirty = false;
 		}
@@ -342,6 +348,18 @@ export class PersistenceCoordinator {
 	/** Get the last successfully persisted state vector. */
 	getLastPersistedStateVector(): Uint8Array | null {
 		return this.lastPersistedStateVector;
+	}
+
+	async flushThrough(targetRevision: number): Promise<boolean> {
+		if (this.committedRevision >= targetRevision) return true;
+		await this.enqueueSave();
+		return this.committedRevision >= targetRevision;
+	}
+
+	private markCommitted(revision: number): void {
+		if (revision <= this.committedRevision) return;
+		this.committedRevision = revision;
+		this.onCommit?.();
 	}
 
 	/**
@@ -460,6 +478,7 @@ export class PersistenceCoordinator {
 		// vector that predates it.
 		const batch = this.takePendingUpdates();
 		const currentStateVector = Y.encodeStateVector(this.document);
+		const revision = this.appliedRevision;
 		const baseStateVector = this.lastPersistedStateVector;
 
 		// Fast path: Yjs already encoded these bytes when the transactions ran, so
@@ -515,7 +534,7 @@ export class PersistenceCoordinator {
 
 		const result = useCheckpointFallback
 			? await this.executeCheckpointFallback(delta)
-			: await this.executeAppend(delta, currentStateVector);
+			: await this.executeAppend(delta, currentStateVector, revision);
 
 		// Nothing reached storage, so these updates are still outstanding.  A
 		// checkpoint supersedes them and needs no restore; a failure of either
@@ -543,9 +562,12 @@ export class PersistenceCoordinator {
 		try {
 			const checkpointUpdate = Y.encodeStateAsUpdate(this.document);
 			const checkpointStateVector = Y.encodeStateVector(this.document);
+			const revision = this.appliedRevision;
 			const checkpointSvHash = bytesToHex(checkpointStateVector.slice(0, 16));
 
 			await this.store.rewriteCheckpoint(checkpointUpdate, checkpointStateVector);
+			if (this.store.confirmCommit) await this.store.confirmCommit();
+			this.markCommitted(revision);
 
 			// Success — update state
 			this.lastPersistedStateVector = checkpointStateVector;
@@ -593,6 +615,7 @@ export class PersistenceCoordinator {
 	private async executeAppend(
 		delta: Uint8Array,
 		currentStateVector: Uint8Array,
+		revision: number,
 	): Promise<SaveResult> {
 		let journalStats: DocStoreJournalStats;
 
@@ -611,6 +634,7 @@ export class PersistenceCoordinator {
 			}
 
 			journalStats = result;
+			if (this.store.confirmCommit) await this.store.confirmCommit();
 		} catch (appendErr) {
 			const errorMessage = appendErr instanceof Error ? appendErr.message : String(appendErr);
 			const errorClass = appendErr instanceof Error ? appendErr.constructor.name : typeof appendErr;
@@ -647,6 +671,7 @@ export class PersistenceCoordinator {
 		}
 
 		// Success — advance persisted state vector
+		this.markCommitted(revision);
 		const svHash = bytesToHex(currentStateVector.slice(0, 16));
 		this.lastPersistedStateVector = currentStateVector;
 		this.consecutiveSaveFailures = 0;
@@ -677,9 +702,12 @@ export class PersistenceCoordinator {
 		try {
 			const checkpointUpdate = Y.encodeStateAsUpdate(this.document);
 			const checkpointStateVector = Y.encodeStateVector(this.document);
+			const revision = this.appliedRevision;
 			const checkpointSvHash = bytesToHex(checkpointStateVector.slice(0, 16));
 
 			await this.store.rewriteCheckpoint(checkpointUpdate, checkpointStateVector);
+			if (this.store.confirmCommit) await this.store.confirmCommit();
+			this.markCommitted(revision);
 
 			// Success
 			this.lastPersistedStateVector = checkpointStateVector;
@@ -799,9 +827,12 @@ export class PersistenceCoordinator {
 		try {
 			const checkpointUpdate = Y.encodeStateAsUpdate(this.document);
 			const checkpointStateVector = Y.encodeStateVector(this.document);
+			const revision = this.appliedRevision;
 			const checkpointSvHash = bytesToHex(checkpointStateVector.slice(0, 16));
 
 			await this.store.rewriteCheckpoint(checkpointUpdate, checkpointStateVector);
+			if (this.store.confirmCommit) await this.store.confirmCommit();
+			this.markCommitted(revision);
 
 			this.lastPersistedStateVector = checkpointStateVector;
 			this.health.lastPersistedStateVectorHash = checkpointSvHash;

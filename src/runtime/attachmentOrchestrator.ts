@@ -84,6 +84,7 @@ export class AttachmentOrchestrator {
 			this.deps.trace,
 			this.deps.getPreservedUnresolvedEntries(),
 			() => this.deps.onPreservedUnresolvedChanged(),
+			() => this.deps.getExcludePatterns(),
 		);
 
 		this.blobSync = blobSync;

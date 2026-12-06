@@ -21,9 +21,8 @@
  *   { v: 1, aud: "yaos-ws", vaultId: "...", iat: ms, exp: ms, nonce: "..." }
  *
  * # Signing key
- * Derived from the existing auth secret so no new deployment secret is needed:
- *   env-token mode  → raw bytes of SYNC_TOKEN
- *   claim mode      → raw bytes of the stored tokenHash (hex string)
+ * Derived using an independent, random deployment key. The current auth
+ * credential binds tickets to its configuration without being the signing key.
  *
  * The invariant is preserved: no Durable Object is woken before the ticket is
  * verified at the Worker edge (INV-SEC-01).
@@ -75,7 +74,8 @@ export interface TicketPayload {
  *
  * Returns null if the auth state is unclaimed (no key material available).
  */
-async function deriveSigningKey(authState: AuthState): Promise<CryptoKey | null> {
+async function deriveSigningKey(authState: AuthState, signingSecret?: string): Promise<CryptoKey | null> {
+	if (!signingSecret || !/^[a-f0-9]{64}$/i.test(signingSecret)) return null;
 	let keyMaterial: string;
 	if (authState.mode === "env") {
 		keyMaterial = authState.envToken;
@@ -84,9 +84,13 @@ async function deriveSigningKey(authState: AuthState): Promise<CryptoKey | null>
 	} else {
 		return null;
 	}
+	const rootKey = await crypto.subtle.importKey(
+		"raw", new TextEncoder().encode(signingSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+	);
+	const key = await crypto.subtle.sign("HMAC", rootKey, new TextEncoder().encode(`yaos-ws-v2:${keyMaterial}`));
 	return crypto.subtle.importKey(
 		"raw",
-		new TextEncoder().encode(keyMaterial),
+		key,
 		{ name: "HMAC", hash: "SHA-256" },
 		false,
 		["sign", "verify"],
@@ -101,9 +105,10 @@ export async function createTicket(
 	authState: AuthState,
 	vaultId: string,
 	ttlMs = TICKET_TTL_MS,
+	signingSecret?: string,
 ): Promise<{ ticket: string; expiresAt: number; ttlMs: number }> {
-	const key = await deriveSigningKey(authState);
-	if (!key) throw new Error("cannot sign ticket: server is unclaimed");
+	const key = await deriveSigningKey(authState, signingSecret);
+	if (!key) throw new Error("ticket signing is unavailable");
 
 	const now = Date.now();
 	const exp = now + ttlMs;
@@ -153,6 +158,7 @@ export async function verifyTicket(
 	ticket: string,
 	authState: AuthState,
 	expectedVaultId: string,
+	signingSecret?: string,
 ): Promise<boolean> {
 	const dot = ticket.indexOf(".");
 	if (dot <= 0 || dot === ticket.length - 1) return false;
@@ -160,7 +166,7 @@ export async function verifyTicket(
 	const encodedPayload = ticket.slice(0, dot);
 	const encodedSig = ticket.slice(dot + 1);
 
-	const key = await deriveSigningKey(authState);
+	const key = await deriveSigningKey(authState, signingSecret);
 	if (!key) return false;
 
 	let sigBytes: Uint8Array;
@@ -230,12 +236,15 @@ export async function handleTicketRoute(
 	json: (body: unknown, status?: number) => Response,
 	env?: Env,
 ): Promise<Response> {
-		try {
-			// Allow a short test TTL override so the integration harness can exercise
-			// the proactive refresh path without waiting 5 minutes.
-			const ttlMs = readTicketTtlMs(env?.YAOS_TICKET_TTL_MS);
-			const result = await createTicket(authState, vaultId, ttlMs);
-			return json(result);
+	const signingSecret = env?.YAOS_TICKET_SIGNING_KEY;
+	if (!signingSecret || !/^[a-f0-9]{64}$/i.test(signingSecret)) {
+		return json({ error: "ticket_signing_unavailable" }, 503);
+	}
+	try {
+		// The integration harness uses a short TTL to exercise proactive refresh.
+		const ttlMs = readTicketTtlMs(env?.YAOS_TICKET_TTL_MS);
+		const result = await createTicket(authState, vaultId, ttlMs, signingSecret);
+		return json(result);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : "ticket creation failed";
 		console.error("[yaos-sync:worker] ticket creation error:", message);

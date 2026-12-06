@@ -1,6 +1,6 @@
 {
 	"name": "yaos-server",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"private": true,
 	"description": "Cloudflare Worker server for Obsidian vault CRDT sync via y-partyserver",
 	"scripts": {
@@ -9,7 +9,8 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"fflate": "^0.8.2",
+		"fflate": "0.8.3",
+		"jose": "6.2.3",
 		"lib0": "0.2.117",
 		"partyserver": "0.3.2",
 		"qrcode-generator": "2.0.4",

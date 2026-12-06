@@ -1,4 +1,4 @@
-import { type App, arrayBufferToHex, MarkdownView, TFile, normalizePath } from "obsidian";
+import { type App, arrayBufferToHex, MarkdownView, Notice, TFile, normalizePath } from "obsidian";
 import * as Y from "yjs";
 import type { VaultSync } from "./vaultSync";
 import type { EditorBindingManager } from "./editorBinding";
@@ -12,6 +12,8 @@ import {
 } from "./frontmatterGuard";
 import { isLocalOrigin } from "./origins";
 import { contentBaselineHash } from "./diskIndex";
+import { isRemotePathAllowed } from "./exclude";
+import { isMarkdownConflictArtifactPath, markdownConflictArtifactPath } from "./markdownConflictArtifact";
 import { PreservedUnresolvedRegistry, type PreservedUnresolvedEntry, type PreservedUnresolvedReason } from "./preservedUnresolved";
 export { isLocalOrigin };
 
@@ -167,6 +169,8 @@ export class DiskMirror {
 		private getDeviceName: () => string = () => "unknown-device",
 		initialPreservedUnresolved: PreservedUnresolvedEntry[] = [],
 		private onPreservedUnresolvedChanged?: () => void,
+		private isMarkdownPathSyncable: (path: string) => boolean = () => true,
+		private getMaxFileBytes: () => number = () => Infinity,
 	) {
 		this.debug = debug;
 		this.preservedUnresolved = new PreservedUnresolvedRegistry(
@@ -211,13 +215,15 @@ export class DiskMirror {
 			for (const change of batch.changes) {
 				switch (change.kind) {
 					case "deleted": {
-						const path = normalizePath(change.path);
-						const baselineText = yTextToString(this.vaultSync.idToText.get(change.fileId));
+						const path = change.path;
+						if (!this.canMaterialize(path)) break;
+						const text = this.vaultSync.idToText.get(change.fileId);
+						const baselineText = text && text.length <= this.getMaxFileBytes() ? yTextToString(text) : null;
 						void this.handleRemoteDelete(path, { baselineText });
 						break;
 					}
 					case "revived": {
-						this.scheduleWrite(normalizePath(change.path));
+						this.scheduleWrite(change.path);
 						break;
 					}
 					case "path-changed": {
@@ -226,8 +232,9 @@ export class DiskMirror {
 						// trigger a disk rename — there is no live file to rename.
 						if (!change.isDeleted) {
 							void this.handleRemoteRename(
-								normalizePath(change.previousPath),
-								normalizePath(change.nextPath),
+								change.previousPath,
+								change.nextPath,
+								change.fileId,
 							);
 						}
 						break;
@@ -235,7 +242,7 @@ export class DiskMirror {
 					case "added": {
 						// New file received from remote — schedule write if active.
 						if (!change.next.deletedAt && !change.next.deleted) {
-							this.scheduleWrite(normalizePath(change.next.path));
+							this.scheduleWrite(change.next.path);
 						}
 						break;
 					}
@@ -385,7 +392,14 @@ export class DiskMirror {
 	// Write scheduling (debounce + concurrency-limited queue)
 	// -------------------------------------------------------------------
 
+	private canMaterialize(path: string): boolean {
+		return isRemotePathAllowed(path, [], this.app.vault?.configDir)
+			&& !isMarkdownConflictArtifactPath(path)
+			&& this.isMarkdownPathSyncable(path);
+	}
+
 	scheduleWrite(path: string): void {
+		if (!this.canMaterialize(path)) return;
 		path = normalizePath(path);
 		if (this.openPaths.has(path)) {
 			this.scheduleOpenWrite(path);
@@ -501,17 +515,22 @@ export class DiskMirror {
 	// -------------------------------------------------------------------
 
 	async flushWrite(path: string, force = false): Promise<void> {
+		if (!this.canMaterialize(path)) return;
 		path = normalizePath(path);
 		return this.runPathWriteLocked(path, () => this.flushWriteUnlocked(path, force));
 	}
 
 	private async flushWriteUnlocked(path: string, force: boolean): Promise<void> {
+		if (!this.canMaterialize(path)) return;
 		const ytext = this.vaultSync.getTextForPath(path);
 		if (!ytext) {
 			this.log(`flushWrite: no Y.Text for "${path}", skipping`);
 			return;
 		}
+		const maxBytes = this.getMaxFileBytes();
+		if (ytext.length > maxBytes) return;
 		const content = ytext.toJSON();
+		if (!this.fitsMarkdownLimit(content)) return;
 
 		if (!force && this.openPaths.has(path)) {
 			if (
@@ -536,6 +555,7 @@ export class DiskMirror {
 			if (existing instanceof TFile) {
 				const currentContent = await this.app.vault.read(existing);
 				if (currentContent === content) {
+					if (this.hasPreservedMove(normalized)) this.clearPreservedUnresolved(normalized);
 					this.log(`flushWrite: "${path}" unchanged, skipping`);
 					return;
 				}
@@ -543,8 +563,21 @@ export class DiskMirror {
 					return;
 				}
 
-				await this.suppressWrite(path, content);
-				await this.app.vault.modify(existing, content);
+				if (this.hasPreservedMove(normalized)) {
+					await this.copyPreservedMove(existing, normalized);
+					await this.suppressWrite(path, content);
+					await this.app.vault.process(existing, (latestContent) => {
+						if (latestContent !== currentContent || this.app.vault.getAbstractFileByPath(normalized) !== existing ||
+							this.vaultSync.getTextForPath(normalized) !== ytext || ytext.toJSON() !== content) {
+							throw new Error("Note changed while its local copy was being preserved");
+						}
+						return content;
+					});
+					this.clearPreservedUnresolved(normalized);
+				} else {
+					await this.suppressWrite(path, content);
+					await this.app.vault.modify(existing, content);
+				}
 				this.log(`flushWrite: updated "${path}" (${content.length} chars)`);
 				this.lastDiskWriteOkAt.set(normalized, Date.now());
 				this._onDiskWriteCallback?.(normalized, await contentBaselineHash(content));
@@ -572,6 +605,7 @@ export class DiskMirror {
 					}
 				}
 				await this.app.vault.create(normalized, content);
+				if (this.hasPreservedMove(normalized)) this.clearPreservedUnresolved(normalized);
 				this.log(
 					`flushWrite: created "${path}" on disk (${content.length} chars)`,
 				);
@@ -630,9 +664,20 @@ export class DiskMirror {
 
 	private async handleRemoteDelete(
 		path: string,
-		options: { baselineText?: string | null } = {},
+		options: { baselineText?: string | null; movedOutsideSync?: boolean } = {},
 	): Promise<void> {
+		if (!this.canMaterialize(path)) return;
 		const normalized = normalizePath(path);
+		await this.runPathWriteLocked(normalized, () =>
+			this.handleRemoteDeleteUnlocked(path, normalized, options));
+	}
+
+	private async handleRemoteDeleteUnlocked(
+		path: string,
+		normalized: string,
+		options: { baselineText?: string | null; movedOutsideSync?: boolean },
+	): Promise<void> {
+		if (!this.canMaterialize(normalized)) return;
 		const wasOpen = this.openPaths.has(normalized);
 		const wasObserved = this.textObservers.has(normalized);
 		const wasSuppressed = this.isSuppressed(normalized);
@@ -656,7 +701,13 @@ export class DiskMirror {
 			data: { wasOpen, hasBaselineText: options.baselineText !== null && options.baselineText !== undefined },
 		});
 		const file = this.app.vault.getAbstractFileByPath(normalized);
+		// The disk copy belongs to an earlier move and is independent of this tombstone.
+		if (this.hasPreservedMove(normalized)) return;
 		if (file instanceof TFile) {
+				if (options.movedOutsideSync) {
+					this.recordPreservedUnresolved(normalized, "remote-move-local-copy");
+					this.editorBindings.unbindByPath(normalized);
+				}
 				try {
 					// Remote delete decision: determine whether to delete, preserve+revive,
 					// or preserve without reviving. Three-way decision avoids conflating
@@ -675,9 +726,11 @@ export class DiskMirror {
 						try {
 							const diskContent = await this.app.vault.read(file);
 							if (diskContent !== lastKnownContent) {
-								// Known baseline exists, local file differs → known dirty.
-								// Preserve and revive: local dirty work wins over remote delete.
-								decision = { kind: "preserve-revive", diskContent };
+								// Keep dirty edits. A move outside sync must not recreate the old path.
+								decision = options.movedOutsideSync
+									? { kind: "preserve-unresolved" }
+									: { kind: "preserve-revive", diskContent };
+								if (options.movedOutsideSync) unresolvedReason = "remote-move-local-copy";
 								this.trace?.("disk", "remote-delete-conflict-preserved", {
 									path,
 									normalizedPath: normalized,
@@ -743,13 +796,11 @@ export class DiskMirror {
 						// Unbind editor before suppressed delete so the vault `delete` event
 						// (which skips unbind due to suppression) doesn't leave a stale binding.
 						this.editorBindings.unbindByPath(normalized);
-						// If this path was previously preserved-unresolved but now
-						// we have a baseline proving it's clean, clear the marker.
-						if (this.preservedUnresolved.resolve(normalized)) {
-							this.onPreservedUnresolvedChanged?.();
-						}
 						this.suppressDelete(path);
 					const deleteMode = await this.deleteLocalReplica(file);
+					if (this.preservedUnresolved.resolve(normalized)) {
+						this.onPreservedUnresolvedChanged?.();
+					}
 					this.trace?.("disk", "remote-delete-applied", {
 						path,
 						deleteMode,
@@ -813,10 +864,8 @@ export class DiskMirror {
 							});
 						}
 					}
-				// kind === "preserve-unresolved": file stays on disk, tombstone
-				// remains in CRDT. The file is NOT auto-revived by later
-				// reconcile/import passes; explicit user action or a future
-				// remote event is required to resolve the limbo state.
+				// Preserve the disk copy and block automatic re-import until a
+				// user action or a later remote event resolves the path.
 				if (decision.kind === "preserve-unresolved") {
 					this._flightEventHandler?.({
 						priority: "critical",
@@ -847,12 +896,9 @@ export class DiskMirror {
 							this.openWriteTimers.delete(normalized);
 						}
 						this.editorBindings.unbindByPath(normalized);
-						this.preservedUnresolved.record({
-							path: normalized,
-							kind: "markdown",
-							reason: unresolvedReason ?? "unknown",
-						});
-						this.onPreservedUnresolvedChanged?.();
+						if (!options.movedOutsideSync) {
+							this.recordPreservedUnresolved(normalized, unresolvedReason ?? "unknown");
+						}
 					}
 			} catch (err) {
 				console.error(
@@ -863,7 +909,17 @@ export class DiskMirror {
 		}
 	}
 
-	private async handleRemoteRename(oldPath: string, newPath: string): Promise<void> {
+	private async handleRemoteRename(oldPath: string, newPath: string, fileId: string): Promise<void> {
+		if (!this.canMaterialize(oldPath) || this.hasPreservedMove(oldPath)) {
+			this.scheduleWrite(newPath);
+			return;
+		}
+		if (!this.canMaterialize(newPath)) {
+			const text = this.vaultSync.idToText.get(fileId);
+			const baselineText = text && text.length <= this.getMaxFileBytes() ? yTextToString(text) : null;
+			await this.handleRemoteDelete(oldPath, { baselineText, movedOutsideSync: true });
+			return;
+		}
 		const oldNormalized = normalizePath(oldPath);
 		const newNormalized = normalizePath(newPath);
 		if (oldNormalized === newNormalized) return;
@@ -982,6 +1038,42 @@ export class DiskMirror {
 	 */
 	isPreservedUnresolved(path: string): boolean {
 		return this.preservedUnresolvedPaths.has(normalizePath(path));
+	}
+
+	hasPreservedMove(path: string): boolean {
+		return this.preservedUnresolved.get(path)?.reason === "remote-move-local-copy";
+	}
+
+	releasePreservedMove(path: string): boolean {
+		if (!this.hasPreservedMove(path)) return false;
+		this.clearPreservedUnresolved(path);
+		this.scheduleWrite(path);
+		return true;
+	}
+
+	async canRestorePreservedMove(path: string, content: string): Promise<boolean> {
+		if (!this.canMaterialize(path) || !this.fitsMarkdownLimit(content)) return false;
+		const normalized = normalizePath(path);
+		const existing = this.app.vault.getAbstractFileByPath(normalized);
+		const currentContent = existing instanceof TFile ? await this.app.vault.read(existing) : null;
+		return currentContent === content || !this.shouldBlockFrontmatterWrite(normalized, currentContent, content);
+	}
+
+	private fitsMarkdownLimit(content: string): boolean {
+		const maxBytes = this.getMaxFileBytes();
+		return content.length <= maxBytes && new TextEncoder().encode(content).byteLength <= maxBytes;
+	}
+
+	private async copyPreservedMove(file: TFile, path: string): Promise<void> {
+		const base = normalizePath(markdownConflictArtifactPath(path, this.getDeviceName(), "disk"));
+		let target = base;
+		for (let copy = 2; this.app.vault.getAbstractFileByPath(target); copy++) {
+			if (copy > 100) throw new Error("No available YAOS conflict filename");
+			target = `${base.slice(0, -3)} ${copy}.md`;
+		}
+		await this.app.vault.copy(file, target);
+		this.trace?.("disk", "remote-move-copy-archived", { path, conflictPath: target });
+		new Notice(`YAOS: Local edits preserved in "${target.split("/").pop()}".`);
 	}
 
 	/**

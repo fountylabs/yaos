@@ -250,6 +250,18 @@ s.section("Test 2: unchanged existing attachment can be overwritten");
 	);
 }
 
+s.section("Uppercase .MD attachments can be downloaded and deleted");
+{
+	const { manager, files, fileManager } = makeHarness();
+	const path = "Attachment.MD";
+	const data = bytes("attachment contents");
+	await runDownload(manager, path, data);
+	s.check(files.has(path), "uppercase .MD attachment materializes");
+	fileManager.trashFile = async (file) => { files.delete(file.path); };
+	await manager["handleRemoteDelete"](path, manager["hashCache"][path]?.hash ?? null);
+	s.check(!files.has(path), "uppercase .MD attachment is removed by remote delete");
+}
+
 s.section("Test 3: create race mismatch is quarantined instead of overwritten");
 {
 	const { vault, manager, files, put, traces } = makeHarness();
@@ -547,7 +559,7 @@ s.section("Test 12: rerunResets cap triggers permanent failure");
 	// Craft a download item that has exhausted retries AND rerunResets
 	const item = {
 		path: "capped.png",
-		hash: "abc123",
+		hash: "a".repeat(64),
 		sizeBytes: 100,
 		status: "processing" as const,
 		retries: 4, // > MAX_RETRIES (3)
@@ -587,7 +599,7 @@ s.section("Test 13: rerunResets below cap allows fresh restart");
 
 	const item = {
 		path: "restartable.png",
-		hash: "def456",
+		hash: "d".repeat(64),
 		sizeBytes: 200,
 		status: "processing" as "pending" | "processing",
 		retries: 4, // > MAX_RETRIES
@@ -749,7 +761,7 @@ s.section("Test 17: importQueue preserves rerunResets near cap");
 			{ path: "near-cap.png", sizeBytes: 100, retries: 2, status: "pending" as const, readyAt: 0, needsRerun: true, rerunResets: 4 },
 		],
 		downloads: [
-			{ path: "at-cap.png", hash: "xyz", sizeBytes: 200, retries: 3, status: "processing" as const, readyAt: 999, needsRerun: true, rerunResets: 5 },
+			{ path: "at-cap.png", hash: "f".repeat(64), sizeBytes: 200, retries: 3, status: "processing" as const, readyAt: 999, needsRerun: true, rerunResets: 5 },
 		],
 	};
 

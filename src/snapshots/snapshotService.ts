@@ -1,4 +1,5 @@
 import { App, Notice, TFile, normalizePath } from "obsidian";
+import type { Text as YText } from "yjs";
 import { BlobSyncManager } from "../sync/blobSync";
 import { DiskMirror } from "../sync/diskMirror";
 import {
@@ -16,6 +17,7 @@ import { VaultSync } from "../sync/vaultSync";
 import type { VaultSyncSettings } from "../settings";
 import type { TraceHttpContext } from "../observability/traceContext";
 import { formatUnknown } from "../utils/format";
+import { isRemotePathAllowed, parseExcludePatterns } from "../sync/exclude";
 import { SnapshotDiffModal, SnapshotListModal } from "./snapshotModals";
 
 interface SnapshotServiceDeps {
@@ -215,11 +217,39 @@ export class SnapshotService {
 					const liveVaultSync = this.deps.getVaultSync();
 					if (!liveVaultSync) return;
 
+					const patterns = parseExcludePatterns(this.deps.getSettings().excludePatterns);
+					const configDir = this.deps.app.vault.configDir;
+					const allowed = (path: string) => isRemotePathAllowed(path, patterns, configDir);
+					const diskMirror = this.deps.getDiskMirror();
+					const allowedMarkdown: string[] = [];
+					let skippedLocalCopies = 0;
+					const snapshotFileIds = new Map(
+						[...diff.contentChanged, ...diff.deletedSinceSnapshot].map(({ path, fileId }) => [path, fileId]),
+					);
+					const snapshotTexts = snapshotDoc.getMap<YText>("idToText");
+					for (const path of markdownPaths.filter(allowed)) {
+						if (diskMirror?.hasPreservedMove(path)) {
+							const fileId = snapshotFileIds.get(path);
+							const content = fileId ? snapshotTexts.get(fileId)?.toJSON() : undefined;
+							let canRestore = false;
+							try {
+								canRestore = content !== undefined && await diskMirror.canRestorePreservedMove(path, content);
+							} catch (err) {
+								this.deps.log(`Could not check local edits for "${path}": ${formatUnknown(err)}`);
+							}
+							if (!canRestore) {
+								skippedLocalCopies++;
+								continue;
+							}
+						}
+						allowedMarkdown.push(path);
+					}
+					const allowedBlobs = blobPaths.filter(allowed);
 					const backupDir = normalizePath(
 						`${this.deps.app.vault.configDir}/plugins/yaos/restore-backups/${new Date().toISOString().replace(/[:.]/g, "-")}`,
 					);
 					let backedUp = 0;
-					for (const path of markdownPaths) {
+					for (const path of allowedMarkdown) {
 						try {
 							const file = this.deps.app.vault.getAbstractFileByPath(path);
 							if (file instanceof TFile) {
@@ -242,17 +272,19 @@ export class SnapshotService {
 					}
 
 					const result = restoreFromSnapshot(snapshotDoc, liveVaultSync.ydoc, {
-						markdownPaths,
-						blobPaths,
+						markdownPaths: allowedMarkdown,
+						blobPaths: allowedBlobs,
 						device: this.deps.getSettings().deviceName,
 					});
 
-					for (const path of markdownPaths) {
-						await this.deps.getDiskMirror()?.flushWrite(path, true);
+					let pendingLocalCopies = 0;
+					for (const path of allowedMarkdown) {
+						await diskMirror?.flushWrite(path, true);
+						if (diskMirror?.hasPreservedMove(path)) pendingLocalCopies++;
 					}
 
-					if (blobPaths.length > 0) {
-						const queued = this.deps.getBlobSync()?.prioritizeDownloads(blobPaths) ?? 0;
+					if (allowedBlobs.length > 0) {
+						const queued = this.deps.getBlobSync()?.prioritizeDownloads(allowedBlobs) ?? 0;
 						if (queued > 0) {
 							this.deps.log(`Restore: queued ${queued} blob downloads`);
 						}
@@ -265,6 +297,8 @@ export class SnapshotService {
 					if (result.markdownUndeleted > 0) parts.push(`${result.markdownUndeleted} files undeleted`);
 					if (result.blobsRestored > 0) parts.push(`${result.blobsRestored} attachments restored`);
 					if (backedUp > 0) parts.push(`backup in ${backupDir}`);
+					if (skippedLocalCopies > 0) parts.push(`${skippedLocalCopies} skipped to protect local edits`);
+					if (pendingLocalCopies > 0) parts.push(`${pendingLocalCopies} preserved local copies still on disk`);
 
 					const msg = parts.length > 0
 						? `Restore complete: ${parts.join(", ")}.`

@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { sleep } from "../harness.ts";
+import { SCHEMA_VERSION } from "../../src/sync/schema.ts";
 
 const HOST = "http://127.0.0.1:8787";
 const VAULT_ID = `yaos-integration-${Date.now().toString(36)}`;
@@ -131,6 +132,10 @@ async function resolveAuthToken(defaultEnvToken: string): Promise<string> {
 async function main() {
 	const persistDir = mkdtempSync(join(tmpdir(), "yaos-wrangler-"));
 	const envToken = randomBytes(32).toString("hex");
+	const envFile = join(persistDir, "fixture.env");
+	writeFileSync(envFile, `SYNC_TOKEN=${envToken}\nYAOS_TICKET_SIGNING_KEY=${randomBytes(32).toString("hex")}\n`, { mode: 0o600 });
+	const rooms = ["", "-schema-guard-room-v" + SCHEMA_VERSION, "-manual-connect", "-hardening-trace", "-ticket-reconnect", "-admission-protocol"]
+		.map((suffix) => VAULT_ID + suffix);
 	const wrangler = spawn(
 		WRANGLER_BIN,
 		[
@@ -143,8 +148,14 @@ async function main() {
 			"http",
 			"--persist-to",
 			persistDir,
+			"--env-file",
+			envFile,
 			"--log-level",
 			"error",
+			"--var",
+			"YAOS_AUTH_MODE:legacy-yaos",
+			"--var",
+			"YAOS_VAULT_IDS:" + rooms.join(","),
 			// Short ticket TTL for the ws-ticket-reconnect smoke test — allows
 			// post-expiry reconnect to be exercised in seconds, not 5 minutes.
 			"--var",
@@ -153,12 +164,7 @@ async function main() {
 		{
 			cwd: resolve("server"),
 			stdio: ["ignore", "pipe", "pipe"],
-			env: {
-				...process.env,
-			CLOUDFLARE_INCLUDE_PROCESS_ENV: "true",
-			CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false",
-			SYNC_TOKEN: envToken,
-			},
+			env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
 		},
 	);
 	const wranglerExit = new Promise<void>((resolvePromise) => {

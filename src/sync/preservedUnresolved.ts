@@ -4,6 +4,7 @@ export type PreservedUnresolvedKind = "markdown" | "blob";
 
 export type PreservedUnresolvedReason =
 	| "remote-delete-missing-baseline"
+	| "remote-move-local-copy"
 	| "remote-delete-read-failed"
 	| "remote-delete-hash-read-failed"
 	| "remote-delete-stat-failed"

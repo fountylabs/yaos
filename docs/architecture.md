@@ -1,5 +1,7 @@
 # Current architecture
 
+YAOS Access uses [authenticated HTTP exchange](access-protocol.md) in the supported plugin build. See the [architecture decision](access-adr.md), [current qualification](access-qualification.md) and [deployment guide](access-operations.md).
+
 ## Runtime boundaries
 
 The shipped Obsidian plugin is built from `src/` into `main.js`. It contains the sync engine and the debug/diagnostics runtime. Debug collection is inert unless the user enables it.
@@ -47,7 +49,7 @@ TTL-only suppression previously confused delayed YAOS events with real external 
 
 ### Startup
 
-Plugin startup does not wait for network capability metadata. Capability probes previously made load completion depend on DNS and HTTP even though the metadata was not required to start local state or the provider. Local state and core sync now start first; capabilities refresh in the background.
+The plugin loads local state before connecting. With a signed-in profile, the HTTP provider confirms compatible capabilities before exchange. Local editing can proceed while remote sync is unavailable.
 
 Attachment observers may start early, but download materialization waits for both Obsidian layout readiness and YAOS startup/reconciliation readiness. Earlier materialization could see a file on disk before Obsidian's in-memory vault view exposed it, producing false absence and `EEXIST` races.
 
@@ -74,11 +76,11 @@ A small room metadata sidecar supports schema admission without loading the full
 
 ## Server receipt
 
-The client tracks its latest local candidate state vector. Server echoes contain the server state vector and persistence-generation metadata. A receipt is granted only when the server state dominates the candidate and the persistence generation has advanced under the same server epoch.
+An HTTP receipt correlates an immutable upload and its local revision watermark to a committed server revision in the current epoch. A receipt confirms only that batch. A newer edit remains pending.
 
 A receipt means the server saved this device's latest tracked local state. It does not mean another device received it, and it is not a per-update pending count.
 
-A new server epoch re-baselines the client and withholds confirmation until new persistence progress is observed. Candidate state is kept in IndexedDB, but a previous `true` receipt is never restored as current truth after plugin restart.
+A new server epoch restarts bootstrap and fences earlier responses. Candidate state is kept in IndexedDB, and a restarted plugin requires a fresh receipt.
 
 ## Attachments
 
@@ -96,9 +98,7 @@ The recovery-v2 and recovery-job designs on feature branches are not current `ma
 
 ## Authentication and schema admission
 
-An unclaimed server is claimed once through the browser setup flow. HTTP routes use a bearer token. WebSocket clients first request a short-lived, vault-scoped HMAC ticket; the long-lived token does not appear in the normal WebSocket URL.
-
-Legacy `?token=` WebSocket authentication remains available during the migration window unless `YAOS_DISABLE_LEGACY_WS_TOKEN=true` is set. `VaultSync` refreshes tickets proactively and patches the provider URL because the current `y-partyserver` reconnect loop does not re-run asynchronous connection parameters.
+An allowed owner claims an unclaimed server through its browser setup page. Cloudflare Access verifies the plugin's opaque OAuth bearer token at the edge. The Worker verifies the signed Access assertion and checks the separate application credential in `X-YAOS-Token`. Legacy WebSocket sync is retained for explicit local regression fixtures.
 
 Plugin and server admit exactly one shared schema version. A mismatch is rejected with `update_required`; mixed-schema writes are not supported.
 

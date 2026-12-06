@@ -52,6 +52,7 @@ function assertEqual(actual: unknown, expected: unknown, msg: string): void {
 const ENV_AUTH = { mode: "env", claimed: true, envToken: "test-secret-token" } satisfies AuthState;
 /** Auth state for claim mode (tokenHash is sha256 of "test-secret-token", pre-computed as dummy hex). */
 const CLAIM_AUTH: AuthState = { mode: "claim", claimed: true, tokenHash: "a".repeat(64) };
+const SIGNING_KEY = "c1".repeat(32);
 const VAULT_ID = "test-vault-abc";
 const OTHER_VAULT_ID = "other-vault-xyz";
 
@@ -63,6 +64,8 @@ function makeTrapEnv(extra: Partial<Env> = {}): Env {
 	const accessed = "Durable Object namespace accessed before auth";
 	return makeEnv({
 		SYNC_TOKEN: ENV_AUTH.envToken,
+		YAOS_VAULT_IDS: VAULT_ID,
+		YAOS_TICKET_SIGNING_KEY: SIGNING_KEY,
 		YAOS_SYNC: makeTrapNamespace(accessed),
 		YAOS_CONFIG: makeTrapNamespace(accessed),
 		...extra,
@@ -75,52 +78,52 @@ function makeTrapEnv(extra: Partial<Env> = {}): Env {
 
 s.section("createTicket / verifyTicket: round-trip (env mode)");
 {
-	const { ticket, expiresAt } = await createTicket(ENV_AUTH, VAULT_ID);
+	const { ticket, expiresAt } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 
 	s.check(typeof ticket === "string" && ticket.includes("."), "ticket is a dot-separated string");
 	s.check(expiresAt > Date.now(), "expiresAt is in the future");
 	s.check(expiresAt <= Date.now() + TICKET_TTL_MS + 1000, "expiresAt within TTL");
 
-	const valid = await verifyTicket(ticket, ENV_AUTH, VAULT_ID);
+	const valid = await verifyTicket(ticket, ENV_AUTH, VAULT_ID, SIGNING_KEY);
 	s.check(valid, "valid ticket verifies correctly");
 }
 
 s.section("createTicket / verifyTicket: round-trip (claim mode)");
 {
-	const { ticket } = await createTicket(CLAIM_AUTH, VAULT_ID);
-	const valid = await verifyTicket(ticket, CLAIM_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(CLAIM_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
+	const valid = await verifyTicket(ticket, CLAIM_AUTH, VAULT_ID, SIGNING_KEY);
 	s.check(valid, "claim-mode ticket verifies correctly");
 }
 
 s.section("verifyTicket: expired ticket is rejected");
 {
 	// Create a ticket that expires immediately.
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, -1);
-	const valid = await verifyTicket(ticket, ENV_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, -1, SIGNING_KEY);
+	const valid = await verifyTicket(ticket, ENV_AUTH, VAULT_ID, SIGNING_KEY);
 	s.check(!valid, "expired ticket (ttlMs=-1) is rejected");
 }
 
 s.section("verifyTicket: wrong vaultId is rejected");
 {
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
-	const valid = await verifyTicket(ticket, ENV_AUTH, OTHER_VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
+	const valid = await verifyTicket(ticket, ENV_AUTH, OTHER_VAULT_ID, SIGNING_KEY);
 	s.check(!valid, "ticket for VAULT_ID does not validate for OTHER_VAULT_ID");
 }
 
 s.section("verifyTicket: tampered payload is rejected");
 {
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 	const [payload, sig] = ticket.split(".");
 	// Flip the last char of the payload.
 	const tamperedPayload = payload!.slice(0, -1) + (payload!.endsWith("a") ? "b" : "a");
 	const tampered = `${tamperedPayload}.${sig}`;
-	const valid = await verifyTicket(tampered, ENV_AUTH, VAULT_ID);
+	const valid = await verifyTicket(tampered, ENV_AUTH, VAULT_ID, SIGNING_KEY);
 	s.check(!valid, "tampered payload is rejected");
 }
 
 s.section("verifyTicket: tampered signature is rejected");
 {
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 	const [payload, sig] = ticket.split(".");
 	// Flip a char at index 5 — well within the non-padding zone of a
 	// 43-char HMAC-SHA256 base64url signature.  Flipping the *last* char
@@ -129,15 +132,15 @@ s.section("verifyTicket: tampered signature is rejected");
 	const idx = 5;
 	const tamperedSig = sig!.slice(0, idx) + (sig![idx] === "a" ? "b" : "a") + sig!.slice(idx + 1);
 	const tampered = `${payload}.${tamperedSig}`;
-	const valid = await verifyTicket(tampered, ENV_AUTH, VAULT_ID);
+	const valid = await verifyTicket(tampered, ENV_AUTH, VAULT_ID, SIGNING_KEY);
 	s.check(!valid, "tampered signature is rejected");
 }
 
 s.section("verifyTicket: wrong auth secret is rejected");
 {
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 	const wrongAuth: AuthState = { mode: "env", claimed: true, envToken: "different-secret" };
-	const valid = await verifyTicket(ticket, wrongAuth, VAULT_ID);
+	const valid = await verifyTicket(ticket, wrongAuth, VAULT_ID, SIGNING_KEY);
 	s.check(!valid, "ticket signed with one secret does not verify under a different secret");
 }
 
@@ -151,7 +154,7 @@ s.section("verifyTicket: malformed ticket strings are rejected");
 		["!invalid.chars", "invalid base64url chars in payload"],
 	];
 	for (const [input, label] of cases) {
-		const valid = await verifyTicket(input, ENV_AUTH, VAULT_ID);
+		const valid = await verifyTicket(input, ENV_AUTH, VAULT_ID, SIGNING_KEY);
 		s.check(!valid, `${label} → rejected`);
 	}
 }
@@ -165,14 +168,14 @@ s.section("handleTicketRoute: issues ticket for authenticated caller");
 	const req = new Request("https://example.test/vault/test-vault/auth/ticket", {
 		method: "POST",
 	});
-	const res = await handleTicketRoute(req, ENV_AUTH, VAULT_ID, json);
+	const res = await handleTicketRoute(req, ENV_AUTH, VAULT_ID, json, makeTrapEnv());
 	assertEqual(res.status, 200, "ticket route returns 200");
 	const body = await res.json() as { ticket?: unknown; expiresAt?: unknown; ttlMs?: unknown };
 	s.check(typeof body.ticket === "string", "response includes ticket string");
 	s.check(typeof body.expiresAt === "number", "response includes expiresAt number");
 	s.check(typeof body.ttlMs === "number", "response includes ttlMs number");
 	// Verify the issued ticket is actually valid.
-	const valid = await verifyTicket(body.ticket as string, ENV_AUTH, VAULT_ID);
+	const valid = await verifyTicket(body.ticket as string, ENV_AUTH, VAULT_ID, SIGNING_KEY);
 	s.check(valid, "issued ticket verifies correctly");
 }
 
@@ -191,9 +194,9 @@ s.section("WS route: valid ticket passes auth gate (does not produce 401/503)");
 	// Both namespaces stay trapped: the route reaches the DO through
 	// getServerByName, which the partyserver mock replaces, so nothing should
 	// ever read a namespace off the env.
-	const env: Env = makeEnv({ SYNC_TOKEN: ENV_AUTH.envToken });
+	const env: Env = makeEnv({ SYNC_TOKEN: ENV_AUTH.envToken, YAOS_TICKET_SIGNING_KEY: SIGNING_KEY });
 
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 	const wsUrl = `https://example.test/vault/sync/${VAULT_ID}?ticket=${encodeURIComponent(ticket)}&schemaVersion=${PINNED_SCHEMA_VERSION}`;
 	const req = new Request(wsUrl, {
 		headers: { Upgrade: "websocket", Connection: "Upgrade" },
@@ -218,7 +221,7 @@ s.section("WS route: valid ticket passes auth gate (does not produce 401/503)");
 s.section("WS route: expired ticket rejected before DO wake");
 {
 	const trapEnv = makeTrapEnv();
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, -1);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, -1, SIGNING_KEY);
 	// Send as plain HTTP (no Upgrade header) — avoids WebSocketPair which is
 	// unavailable in Node.js.  The auth gate fires before any WS-specific code.
 	const req = new Request(
@@ -239,7 +242,7 @@ s.section("WS route: expired ticket rejected before DO wake");
 s.section("WS route: tampered ticket rejected before DO wake");
 {
 	const trapEnv = makeTrapEnv();
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 	const [payload, sig] = ticket.split(".");
 	const idx = 5;
 	const tampered = `${payload}.${sig!.slice(0, idx)}${sig![idx] === "a" ? "b" : "a"}${sig!.slice(idx + 1)}`;
@@ -261,7 +264,7 @@ s.section("WS route: tampered ticket rejected before DO wake");
 s.section("WS route: ticket for wrong vaultId rejected before DO wake");
 {
 	const trapEnv = makeTrapEnv();
-	const { ticket } = await createTicket(ENV_AUTH, OTHER_VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, OTHER_VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 	const req = new Request(
 		`https://example.test/vault/sync/${VAULT_ID}?ticket=${encodeURIComponent(ticket)}&schemaVersion=${PINNED_SCHEMA_VERSION}`,
 	);
@@ -277,28 +280,12 @@ s.section("WS route: ticket for wrong vaultId rejected before DO wake");
 	s.check(!doTouched, "wrong-vault ticket: DO namespace not touched");
 }
 
-s.section("WS route: legacy ?token= still accepted (migration path)");
+s.section("WS route: query bearer is rejected before DO wake");
 {
-	// Same harness constraint: partyserver throws post-auth.  Call
-	// handleSyncSocketRoute directly and catch the expected throw.
-	const env: Env = makeEnv({ SYNC_TOKEN: ENV_AUTH.envToken });
-
-	const wsUrl = `https://example.test/vault/sync/${VAULT_ID}?token=${encodeURIComponent(ENV_AUTH.envToken)}&schemaVersion=${PINNED_SCHEMA_VERSION}`;
-	const req = new Request(wsUrl, {
-		headers: { Upgrade: "websocket", Connection: "Upgrade" },
-	});
-
-	let authGateRejected = false;
-	try {
-		const res = await handleSyncSocketRoute(req, env, ENV_AUTH, VAULT_ID);
-		authGateRejected = res.status === 401 || res.status === 503;
-	} catch (err) {
-		const msg = String(err);
-		if (!msg.includes("INV-SEC-01") && !msg.includes("Durable Object namespace")) {
-			throw err;
-		}
-	}
-	s.check(!authGateRejected, "legacy ?token= passes auth gate (migration path)");
+	const res = await worker.fetch(new Request(
+		`https://example.test/vault/sync/${VAULT_ID}?token=${encodeURIComponent(ENV_AUTH.envToken)}&schemaVersion=${PINNED_SCHEMA_VERSION}`,
+	), makeTrapEnv());
+	assertEqual(res.status, 401, "query bearer cannot authenticate");
 }
 
 s.section("WS route: no ticket and no token → rejected before DO wake");
@@ -322,11 +309,12 @@ s.section("WS route: no ticket and no token → rejected before DO wake");
 s.section("WS route: the pinned schema is enforced by equality and never probes a Durable Object");
 {
 	for (const schemaVersion of [PINNED_SCHEMA_VERSION - 1, PINNED_SCHEMA_VERSION + 1]) {
-		const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
+		const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 		const authenticatedRequests = [
 			{
-				label: "legacy token",
-				url: `https://example.test/vault/sync/${VAULT_ID}?token=${encodeURIComponent(ENV_AUTH.envToken)}&schemaVersion=${schemaVersion}`,
+				label: "authorization header",
+				url: `https://example.test/vault/sync/${VAULT_ID}?schemaVersion=${schemaVersion}`,
+				headers: { Authorization: `Bearer ${ENV_AUTH.envToken}` },
 			},
 			{
 				label: "short-lived ticket",
@@ -334,10 +322,10 @@ s.section("WS route: the pinned schema is enforced by equality and never probes 
 			},
 		];
 
-		for (const { label, url } of authenticatedRequests) {
+		for (const { label, url, headers } of authenticatedRequests) {
 			const trapEnv = makeTrapEnv();
 			resetGetServerByNameCallCount();
-			const res = await worker.fetch(new Request(url), trapEnv);
+			const res = await worker.fetch(new Request(url, { headers }), trapEnv);
 			assertEqual(res.status, 426, `${label}, schema v${schemaVersion} returns 426`);
 			const body = await res.json() as Record<string, unknown>;
 			assertEqual(body.error, "update_required", `${label}, schema v${schemaVersion} uses update_required`);
@@ -371,7 +359,7 @@ s.section("WS route: the pinned schema is enforced by equality and never probes 
 
 s.section("WS route: an undeclared schema is rejected, never defaulted to a legacy version");
 {
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
 	const undeclaredRequests = [
 		{ label: "no schemaVersion param", query: "" },
 		{ label: "blank schemaVersion", query: "&schemaVersion=" },
@@ -405,8 +393,8 @@ s.section("WS route: an undeclared schema is rejected, never defaulted to a lega
 
 s.section("authenticateSocketRequest: valid ticket → ok, method: ticket");
 {
-	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID);
-	const result = await authenticateSocketRequest(ticket, null, ENV_AUTH, VAULT_ID, false);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
+	const result = await authenticateSocketRequest(ticket, null, ENV_AUTH, VAULT_ID, false, SIGNING_KEY);
 	s.check(result.ok, "valid ticket → ok");
 	s.check(result.ok && result.method === "ticket", "valid ticket → method is ticket");
 }
@@ -474,43 +462,13 @@ s.section("WS route: legacy ?token= rejected when YAOS_DISABLE_LEGACY_WS_TOKEN i
 	s.check(!doTouched, "legacy-disabled rejection: DO not touched");
 }
 
-s.section("WS route: legacy warning logged on successful legacy auth");
+s.section("A ticket requires a distinct deployment signing key");
 {
-	// Call handleSyncSocketRoute directly with a valid legacy token.
-	// The warning fires inside the route after auth succeeds.
-	// The partyserver mock throws post-auth (expected); we catch it.
-	const env: Env = makeEnv({ SYNC_TOKEN: ENV_AUTH.envToken });
-	const req = new Request(
-		`https://example.test/vault/sync/${VAULT_ID}?token=${encodeURIComponent(ENV_AUTH.envToken)}&schemaVersion=${PINNED_SCHEMA_VERSION}`,
-	);
-
-	const warnMessages: string[] = [];
-	const originalWarn = console.warn;
-	console.warn = (...args: unknown[]) => {
-		warnMessages.push(args.map(String).join(" "));
-		originalWarn(...args);
-	};
-
-	try {
-		await handleSyncSocketRoute(req, env, ENV_AUTH, VAULT_ID);
-	} catch (err) {
-		const msg = String(err);
-		if (!msg.includes("INV-SEC-01") && !msg.includes("Durable Object namespace")) {
-			console.warn = originalWarn;
-			throw err;
-		}
-	} finally {
-		console.warn = originalWarn;
-	}
-
-	s.check(
-		warnMessages.some((m) => m.includes("legacy") && m.includes("?token=")),
-		"route emits legacy ?token= warning on successful legacy auth",
-	);
-	s.check(
-		!warnMessages.some((m) => m.includes(ENV_AUTH.envToken)),
-		"legacy warning does not leak the actual token value",
-	);
+	const { ticket } = await createTicket(ENV_AUTH, VAULT_ID, TICKET_TTL_MS, SIGNING_KEY);
+	s.check(!await verifyTicket(ticket, ENV_AUTH, VAULT_ID, "d2".repeat(32)), "a different signing secret is rejected");
+	s.check(!await verifyTicket(ticket, ENV_AUTH, VAULT_ID), "verification fails closed without the signing secret");
+	const response = await handleTicketRoute(new Request("https://example.test"), ENV_AUTH, VAULT_ID, json);
+	assertEqual(response.status, 503, "ticket minting fails closed without the signing secret");
 }
 
 // ---------------------------------------------------------------------------

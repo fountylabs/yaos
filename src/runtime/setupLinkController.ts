@@ -1,93 +1,105 @@
-import { type App, Notice } from "obsidian";
+import { Modal, Notice, type App } from "obsidian";
 import type { VaultSyncSettings } from "../settings";
-import { ConfirmModal } from "../ui/ConfirmModal";
+import { httpsOrigin } from "../auth/accessProvider";
+import { validRoomId } from "@shared/roomId";
+
+interface SetupConfirmation {
+	host: string;
+	vaultId: string;
+	tokenFingerprint: string;
+}
+
+export function confirmSetupLink(app: App, confirmation: SetupConfirmation): Promise<boolean> {
+	return new Promise((resolve) => {
+		let accepted = false;
+		const modal = new Modal(app);
+		modal.setTitle("Connect this vault to YAOS Access?");
+		const { contentEl } = modal;
+		contentEl.createEl("p", { text: "Continue if these details match the connection you intended to open." });
+		const details = contentEl.createEl("dl");
+		details.createEl("dt", { text: "Server" });
+		details.createEl("dd", { text: confirmation.host });
+		details.createEl("dt", { text: "Vault ID" });
+		details.createEl("dd", { text: confirmation.vaultId });
+		details.createEl("dt", { text: "Token fingerprint (first 16 hex digits of SHA-256)" });
+		details.createEl("dd", { text: confirmation.tokenFingerprint });
+		const buttons = contentEl.createDiv({ cls: "modal-button-container" });
+		buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => modal.close());
+		buttons.createEl("button", { text: "Save connection", cls: "mod-cta" }).addEventListener("click", () => {
+			accepted = true;
+			modal.close();
+		});
+		modal.onClose = () => {
+			contentEl.empty();
+			resolve(accepted);
+		};
+		modal.open();
+	});
+}
 
 interface SetupLinkControllerDeps {
-	app: App;
 	getSettings(): VaultSyncSettings;
-	isMarkdownPathSyncable(path: string): boolean;
+	confirmSetup(confirmation: SetupConfirmation): Promise<boolean>;
 	updateSettings(
 		mutator: (settings: VaultSyncSettings) => void,
 		reason?: string,
 	): Promise<void>;
-	refreshServerCapabilities(reason?: string): Promise<void>;
-	hasSyncRuntime(): boolean;
-	initSync(): void;
+}
+
+function isConfigured(settings: VaultSyncSettings): boolean {
+	return Boolean(settings.host.trim() || settings.token.trim() || settings.tokenSecretId || settings.accessIssuer.trim());
 }
 
 export class SetupLinkController {
+	private confirmationPending = false;
+
 	constructor(private readonly deps: SetupLinkControllerDeps) {}
 
 	async handleSetupLink(params: Record<string, string>): Promise<void> {
-		const host = typeof params.host === "string" ? params.host.trim() : "";
+		if (this.confirmationPending) return;
+		if (isConfigured(this.deps.getSettings())) {
+			new Notice("Setup links only work in an unconfigured vault. Change the existing connection in YAOS Access settings.", 8000);
+			return;
+		}
+		const rawHost = typeof params.host === "string" ? params.host.trim() : "";
+		let host: string;
+		try {
+			if (rawHost.length > 512) throw new Error("Server origin is too long");
+			host = httpsOrigin(rawHost);
+		} catch {
+			new Notice("Setup link needs a canonical HTTPS server origin.");
+			return;
+		}
 		const token = typeof params.token === "string" ? params.token.trim() : "";
 		const incomingVaultId = typeof params.vaultId === "string" ? params.vaultId.trim() : "";
-		if (!host || !token) {
-			new Notice("Setup link is missing a host or token.");
+		if (!token || token.length > 1024 || /\p{Cc}/u.test(token)) {
+			new Notice("Setup link needs a valid shared YAOS token.");
 			return;
 		}
-		if (!incomingVaultId) {
+		if (!validRoomId(incomingVaultId)) {
 			new Notice(
-				"Setup link is missing the vault ID. This may create a separate sync room on this device.",
+				"Setup link needs a valid authorized vault ID.",
 				8000,
 			);
-		}
-
-		const currentVaultId = this.deps.getSettings().vaultId?.trim() ?? "";
-		if (incomingVaultId && currentVaultId && incomingVaultId !== currentVaultId) {
-			const localMarkdownCount = this.deps.app.vault
-				.getMarkdownFiles()
-				.filter((file) => this.deps.isMarkdownPathSyncable(file.path))
-				.length;
-			if (localMarkdownCount > 5) {
-				const confirmed = await this.confirmVaultIdSwitch(
-					currentVaultId,
-					incomingVaultId,
-					localMarkdownCount,
-				);
-				if (!confirmed) {
-					new Notice("Pairing cancelled. Vault ID unchanged.", 6000);
-					return;
-				}
-			}
-		}
-
-		await this.deps.updateSettings((settings) => {
-			settings.host = host.replace(/\/$/, "");
-			settings.token = token;
-			if (incomingVaultId) {
-				settings.vaultId = incomingVaultId;
-			}
-		}, "setup-link");
-		await this.deps.refreshServerCapabilities();
-		new Notice("Server linked. Starting sync...", 6000);
-
-		if (!this.deps.hasSyncRuntime()) {
-			this.deps.initSync();
 			return;
 		}
 
-		new Notice("Settings saved. Reload the plugin to reconnect with the new server.", 8000);
-	}
-
-	private async confirmVaultIdSwitch(
-		currentVaultId: string,
-		incomingVaultId: string,
-		localMarkdownCount: number,
-	): Promise<boolean> {
-		return await new Promise((resolve) => {
-			new ConfirmModal(
-				this.deps.app,
-				"Switch vault ID",
-				`This pairing link points to a different vault ID. ` +
-					`Current vault ID: ${currentVaultId}. Incoming vault ID: ${incomingVaultId}. ` +
-					`This vault currently has ${localMarkdownCount} local markdown files. ` +
-					`Switching rooms may pull a different remote state. Continue and switch to the incoming vault ID?`,
-				() => resolve(true),
-				"Switch vault ID",
-				"Keep current vault ID",
-				() => resolve(false),
-			).open();
-		});
+		this.confirmationPending = true;
+		try {
+			const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+			const tokenFingerprint = Array.from(new Uint8Array(digest).slice(0, 8), (byte) => byte.toString(16).padStart(2, "0")).join("");
+			if (!await this.deps.confirmSetup({ host, vaultId: incomingVaultId, tokenFingerprint })) return;
+			await this.deps.updateSettings((settings) => {
+				if (isConfigured(settings)) throw new Error("Setup profile is already configured");
+				settings.host = host;
+				settings.token = token;
+				settings.vaultId = incomingVaultId;
+			}, "setup-link");
+			new Notice("Setup saved. Review the Access issuer and sign in from YAOS Access settings.", 8000);
+		} catch {
+			new Notice("Could not save setup details. Open YAOS Access settings to verify the connection.", 8000);
+		} finally {
+			this.confirmationPending = false;
+		}
 	}
 }

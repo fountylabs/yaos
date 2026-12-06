@@ -1,5 +1,5 @@
 import { getServerByName } from "partyserver";
-import { getSocketAuthToken, isAuthorized } from "./auth";
+import { getHttpAuthToken, isAuthorized } from "./auth";
 import { json, withCors } from "./http";
 import { fetchVaultSchemaVersion } from "./trace";
 import { verifyTicket } from "./ticket";
@@ -126,6 +126,7 @@ export async function authenticateSocketRequest(
 	authState: AuthState,
 	vaultId: string,
 	disableLegacyToken: boolean,
+	signingSecret?: string,
 ): Promise<SocketAuthResult> {
 	if (!authState.claimed) {
 		return { ok: false, reason: "unclaimed" };
@@ -135,7 +136,7 @@ export async function authenticateSocketRequest(
 	}
 
 	if (ticket !== null) {
-		const ticketValid = await verifyTicket(ticket, authState, vaultId);
+		const ticketValid = await verifyTicket(ticket, authState, vaultId, signingSecret);
 		return ticketValid
 			? { ok: true, method: "ticket" }
 			: { ok: false, reason: "unauthorized" };
@@ -160,30 +161,24 @@ export async function handleSyncSocketRoute(
 	env: Env,
 	authState: AuthState,
 	vaultId: string,
+	roomAdmission?: () => Response | null,
 ): Promise<Response> {
 	const url = new URL(req.url);
-	const token = getSocketAuthToken(req);
+	const token = getHttpAuthToken(req);
 	const ticket = url.searchParams.get("ticket");
 	const clientSchemaVersion = parseClientSchemaVersion(url);
 	const disableLegacyToken = !!env.YAOS_DISABLE_LEGACY_WS_TOKEN;
 
 	const authResult = await authenticateSocketRequest(
-		ticket, token, authState, vaultId, disableLegacyToken,
+		ticket, token, authState, vaultId, disableLegacyToken, env.YAOS_TICKET_SIGNING_KEY,
 	);
 
 	if (!authResult.ok) {
 		logSocketRejection(vaultId, authResult.reason);
 		return returnSocketResponse(req, rejectSocket(req, authResult.reason));
 	}
-
-	// Warn on every legacy-token connection so operators can monitor adoption
-	// before enabling YAOS_DISABLE_LEGACY_WS_TOKEN.
-	if (authResult.method === "legacy-token") {
-		console.warn(
-			`[yaos-sync:worker] legacy ?token= WebSocket auth for vault ${vaultId.slice(0, 8)} — ` +
-			`upgrade client to use short-lived tickets, or set YAOS_DISABLE_LEGACY_WS_TOKEN to enforce`,
-		);
-	}
+	const roomRejection = roomAdmission?.();
+	if (roomRejection) return returnSocketResponse(req, roomRejection);
 
 	if (clientSchemaVersion === null) {
 		// WebSocket admission events must not write to YAOS_SYNC storage
@@ -274,4 +269,3 @@ export async function handleSyncSocketRoute(
 	const stub = await getServerByName(env.YAOS_SYNC, vaultId);
 	return await stub.fetch(req);
 }
-

@@ -1,5 +1,7 @@
 import * as Y from "yjs";
 import { YServer } from "y-partyserver";
+import { BodyLimitError, readBoundedJson } from "./shared/boundedBody";
+import { decodeBoundedUpdate, DocumentLimitError, withinRoomBudget, withinRoomStructureBudget } from "./shared/documentLimits";
 import type { Connection, ConnectionContext, WSMessage } from "partyserver";
 import { runSerialized, runSingleFlight } from "./asyncConcurrency";
 import {
@@ -13,7 +15,10 @@ import {
 	createSnapshot,
 	hasSnapshotForDay,
 	getLatestSnapshotIndex,
+	prepareSnapshot,
 	verifySnapshotExists,
+	today,
+	SnapshotQuotaError,
 	applyRetention,
 	type SnapshotResult,
 } from "./snapshot";
@@ -26,7 +31,7 @@ import {
 	type TraceEntry as StoredTraceEntry,
 } from "./traceStore";
 import { trySendSvEcho, type SvEchoSendResult } from "./svEcho";
-import { isUpdateBearingSyncMessage } from "./syncMessageClassifier";
+import { isUpdateBearingSyncMessage, readSyncUpdate } from "./syncMessageClassifier";
 import { bytesToHex } from "./hex";
 import { sha256Hex } from "./hex";
 import {
@@ -35,6 +40,9 @@ import {
 } from "./persistenceCoordinator";
 import type { LoadedDocState } from "./sqlDocStore";
 import type { Env } from "./routes/types";
+import { ACCESS_AUTH_MODE, LEGACY_AUTH_MODE } from "./routes/access";
+import { INTERNAL_EXCHANGE_PATH } from "./routes/exchange";
+import { AccessExchangeRoom } from "./accessExchangeRoom";
 
 const MAX_DEBUG_TRACE_EVENTS = 200;
 const JOURNAL_COMPACT_MAX_ENTRIES = 50;
@@ -114,7 +122,11 @@ export class VaultSyncServer extends YServer<Env> {
 	private roomIdHint: string | null = null;
 	private sqlDocStore: SqlDocStore | null = null;
 	private persistence: PersistenceCoordinator | null = null;
+	private exchangeRoom?: AccessExchangeRoom;
+	private exchangeIdentity?: Promise<string>;
 	private snapshotMaybeChain: Promise<void> = Promise.resolve();
+	private snapshotInFlight = false;
+	private censusCache: { expiresAt: number; result: ReturnType<VaultSyncServer["getCrdtFootprint"]> } | undefined;
 	private roomMeta: RoomMeta | null = null;
 	private readonly traceRateLimiter = new TraceRateLimiter();
 	private readonly svEchoCounters: SvEchoCounters = {
@@ -139,6 +151,7 @@ export class VaultSyncServer extends YServer<Env> {
 	 * refusal is diagnosable without reading logs.
 	 */
 	private loadFailure: string | null = null;
+	private loadedUpdateRejected = false;
 
 	/** Tombstone-reap observability fields. */
 	private tombstoneReapAttempted = false;
@@ -202,6 +215,10 @@ export class VaultSyncServer extends YServer<Env> {
 	 */
 
 	async onConnect(connection: Connection, ctx: ConnectionContext): Promise<void> {
+		if (this.env.YAOS_AUTH_MODE !== LEGACY_AUTH_MODE) {
+			connection.close(1008, "update_required");
+			return;
+		}
 		await super.onConnect(connection, ctx);
 		this.recordSvEchoResult(trySendSvEcho(connection, this.document, "baseline", this.svEchoDurability()));
 	}
@@ -231,11 +248,7 @@ export class VaultSyncServer extends YServer<Env> {
 		bytesTotal: 0,
 		bytesMax: 0,
 	};
-	/**
-	 * One ring per instance so trimming needs no per-trace `list`.  See
-	 * TraceRing: the naive form cost ~201 rows read per trace and was the whole
-	 * of this room's read amplification.
-	 */
+	/** Reuse the persisted retention index across Durable Object instances. */
 	private readonly traceRing = new TraceRing(MAX_DEBUG_TRACE_EVENTS);
 
 	private ensureDocUpdateWatcher(): void {
@@ -245,7 +258,12 @@ export class VaultSyncServer extends YServer<Env> {
 	}
 
 	handleMessage(connection: Connection, message: WSMessage): void {
+		if (this.env.YAOS_AUTH_MODE !== LEGACY_AUTH_MODE) {
+			connection.close(1008, "update_required");
+			return;
+		}
 		const shouldEcho = isUpdateBearingSyncMessage(message);
+		if (shouldEcho && !this.admitLegacyUpdate(connection, message)) return;
 		this.ensureDocUpdateWatcher();
 		const svBefore = shouldEcho ? Y.encodeStateVector(this.document) : null;
 		const updatesBefore = this.docUpdateCount;
@@ -284,10 +302,39 @@ export class VaultSyncServer extends YServer<Env> {
 		}
 	}
 
+	private admitLegacyUpdate(connection: Connection, message: WSMessage): boolean {
+		const candidate = new Y.Doc();
+		try {
+			const update = readSyncUpdate(message);
+			decodeBoundedUpdate(update);
+			Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.document));
+			Y.applyUpdate(candidate, update);
+			if (candidate.store.pendingStructs || candidate.store.pendingDs) {
+				connection.close(1008, "unresolved_dependencies");
+				return false;
+			}
+			if (withinRoomBudget(candidate)) return true;
+			connection.close(1009, "payload_too_large");
+			return false;
+		} catch (error) {
+			if (error instanceof DocumentLimitError) connection.close(1009, "payload_too_large");
+			else connection.close(1008, "invalid_update");
+			return false;
+		} finally {
+			candidate.destroy();
+		}
+	}
+
 	async fetch(request: Request): Promise<Response> {
+		const url = new URL(request.url);
+		if (url.origin === "https://internal" && url.pathname === INTERNAL_EXCHANGE_PATH && request.method === "POST") {
+			return await this.fetchAccessExchange(request);
+		}
+		if (this.env.YAOS_AUTH_MODE !== LEGACY_AUTH_MODE && request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+			return json({ error: "update_required" }, 409);
+		}
 		this.captureRoomIdHint(request);
 
-		const url = new URL(request.url);
 		if (request.method === "GET" && url.pathname === "/__yaos/meta") {
 			return json({
 				roomId: this.getRoomId(),
@@ -328,7 +375,7 @@ export class VaultSyncServer extends YServer<Env> {
 				svEcho: { ...this.svEchoCounters },
 				persistence: serverHealth,
 				documentSummary: this.documentLoaded ? this.getDocumentSummary() : null,
-				crdtFootprint: wantCensus && this.documentLoaded ? this.getCrdtFootprint() : null,
+				crdtFootprint: wantCensus && this.documentLoaded ? this.getCachedCrdtFootprint() : null,
 				storage: {
 					coldLoadDurationMs: this.coldLoadDurationMs,
 					oversizedDeltaCount: this.oversizedDeltaCount,
@@ -347,15 +394,16 @@ export class VaultSyncServer extends YServer<Env> {
 			});
 		}
 
-		if (request.method === "POST" && url.pathname === "/__yaos/trace") {
-			let body: { event?: string; data?: Record<string, unknown> } = {};
+		if (request.method === "POST" && url.origin === "https://internal" && url.pathname === "/__yaos/trace") {
+			let body: { event?: string; data?: Record<string, unknown> } | null;
 			try {
-				body = await request.json();
-			} catch {
+				body = await readBoundedJson(request, 32 * 1024) as typeof body;
+			} catch (error) {
+				if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
 				return json({ error: "invalid json" }, 400);
 			}
 
-			if (!body.event || typeof body.event !== "string") {
+			if (typeof body?.event !== "string" || !body.event) {
 				return json({ error: "missing event" }, 400);
 			}
 
@@ -371,15 +419,9 @@ export class VaultSyncServer extends YServer<Env> {
 			return json(await this.executeEmergencyCompact());
 		}
 
-		if (request.method === "POST" && url.pathname === "/__yaos/snapshot-maybe") {
-			await this.ensureDocumentLoaded();
-			let body: { device?: string } = {};
-			try {
-				body = await request.json();
-			} catch {
-				body = {};
-			}
-			return json(await this.createDailySnapshotMaybe(body.device));
+		if (request.method === "POST" && url.origin === "https://internal" &&
+			(url.pathname === "/__yaos/snapshot-maybe" || url.pathname === "/__yaos/snapshot-manual")) {
+			return await this.handleSnapshotCreate(request, url.pathname.endsWith("-manual"));
 		}
 
 		// PartyServer internal management routes (e.g. /cdn-cgi/partyserver/set-name/)
@@ -396,6 +438,58 @@ export class VaultSyncServer extends YServer<Env> {
 
 		await this.ensureDocumentLoaded();
 		return super.fetch(request);
+	}
+
+	private async fetchAccessExchange(request: Request): Promise<Response> {
+		if (this.env.YAOS_AUTH_MODE !== ACCESS_AUTH_MODE) return json({ error: "update_required" }, 409);
+		let scope: unknown;
+		try {
+			scope = JSON.parse(decodeURIComponent(request.headers.get("X-YAOS-Internal-Access") ?? ""));
+		} catch {
+			return json({ error: "access_required" }, 401);
+		}
+		if (!Array.isArray(scope)) return json({ error: "access_required" }, 401);
+		const [subject, expiresAt, vaultId]: unknown[] = scope;
+		if (typeof subject !== "string" || !subject || typeof expiresAt !== "number" || !Number.isFinite(expiresAt) ||
+			expiresAt <= Date.now() || typeof vaultId !== "string" || !vaultId) {
+			return json({ error: "access_required" }, 401);
+		}
+		this.roomIdHint ??= vaultId;
+		if (!this.exchangeRoom) {
+			// Previously hibernating legacy connections may survive deployment.
+			for (const socket of this.ctx.getWebSockets()) socket.close(1008, "update_required");
+			this.exchangeRoom = new AccessExchangeRoom(
+				this.document,
+				this.getPersistenceCoordinator(),
+				() => this.getExchangeIdentity(),
+				() => this.currentSchemaVersion(),
+			);
+		}
+		const response = await this.exchangeRoom.fetch(request, subject, expiresAt);
+		if (response.ok) await this.syncRoomMetaFromDocument();
+		return response;
+	}
+
+	private getExchangeIdentity(): Promise<string> {
+		this.exchangeIdentity ??= (async () => {
+			await this.ensureDocumentLoaded();
+			const key = "accessRoomIdentity";
+			const stored = await this.ctx.storage.get<unknown>(key);
+			if (stored !== undefined) {
+				if (typeof stored !== "string" || !/^[0-9a-f-]{36}$/.test(stored)) {
+					throw new Error("Invalid stored room identity");
+				}
+				return stored;
+			}
+			const identity = crypto.randomUUID();
+			await this.ctx.storage.put(key, identity);
+			await this.ctx.storage.sync();
+			return identity;
+		})().catch((error: unknown) => {
+			this.exchangeIdentity = undefined;
+			throw error;
+		});
+		return this.exchangeIdentity;
 	}
 
 	/**
@@ -433,6 +527,7 @@ export class VaultSyncServer extends YServer<Env> {
 
 	private async ensureDocumentLoaded(): Promise<void> {
 		if (this.documentLoaded) return;
+		if (this.loadedUpdateRejected) throw new Error("Stored Yjs state cannot be served");
 		const gate = { inFlight: this.loadPromise };
 		const run = runSingleFlight(gate, async () => {
 			if (this.documentLoaded) return;
@@ -474,11 +569,24 @@ export class VaultSyncServer extends YServer<Env> {
 			const sqlHasData = sqlState.snapshot !== null || sqlState.journalUpdates.length > 0;
 
 			if (sqlHasData) {
-				if (sqlState.snapshot) {
-					Y.applyUpdate(this.document, sqlState.snapshot);
-				}
-				for (const update of sqlState.journalUpdates) {
-					Y.applyUpdate(this.document, update);
+				try {
+					const updates = sqlState.snapshot ? [sqlState.snapshot, ...sqlState.journalUpdates] : sqlState.journalUpdates;
+					for (const update of updates) {
+						decodeBoundedUpdate(update);
+						Y.applyUpdate(this.document, update);
+						if (!withinRoomStructureBudget(this.document)) throw new DocumentLimitError("Stored room exceeds its limits");
+					}
+					if (!withinRoomBudget(this.document)) throw new DocumentLimitError("Stored room exceeds its limits");
+					if (this.document.store.pendingStructs || this.document.store.pendingDs) {
+						throw new Error("Stored room has unresolved Yjs dependencies");
+					}
+				} catch {
+					// Leave the original checkpoint and journal untouched. A
+					// partial in-memory load must never be served or retried.
+					this.loadedUpdateRejected = true;
+					this.loadFailure = "Stored Yjs state cannot be served. Restore a known-good room backup.";
+					this.getPersistenceCoordinator().health.status = "degraded";
+					throw new Error(this.loadFailure);
 				}
 
 				const loadedSV = Y.encodeStateVector(this.document);
@@ -688,6 +796,14 @@ export class VaultSyncServer extends YServer<Env> {
 	 * This walks every struct and fully re-encodes the document, so it is far
 	 * too expensive for the periodic debug poll and is opt-in only.
 	 */
+	private getCachedCrdtFootprint(): ReturnType<VaultSyncServer["getCrdtFootprint"]> {
+		const now = Date.now();
+		if (!this.censusCache || this.censusCache.expiresAt <= now) {
+			this.censusCache = { expiresAt: now + 60_000, result: this.getCrdtFootprint() };
+		}
+		return this.censusCache.result;
+	}
+
 	private getCrdtFootprint(): {
 		clients: number;
 		structs: number;
@@ -878,9 +994,8 @@ export class VaultSyncServer extends YServer<Env> {
 				// Cost: O(doc size) to encode + hash. Acceptable at daily frequency.
 				const latest = await getLatestSnapshotIndex(vaultId, bucket);
 				if (latest?.fullUpdateHash) {
-					const rawUpdate = Y.encodeStateAsUpdate(this.document);
-					const currentHash = await sha256Hex(rawUpdate);
-					if (latest.fullUpdateHash === currentHash) {
+					const prepared = await prepareSnapshot(this.document);
+					if (latest.fullUpdateHash === prepared.fullUpdateHash) {
 						// Before skipping: verify the pointed snapshot actually exists.
 						// A poisoned latest pointer (payload never written) would
 						// otherwise cause us to skip forever.
@@ -903,8 +1018,7 @@ export class VaultSyncServer extends YServer<Env> {
 							triggeredBy,
 							reason: "daily",
 							pinned: false,
-							precomputedRawUpdate: rawUpdate,
-							precomputedFullUpdateHash: currentHash,
+							prepared,
 						},
 					);
 
@@ -966,6 +1080,80 @@ export class VaultSyncServer extends YServer<Env> {
 		);
 		this.snapshotMaybeChain = serialized.chain;
 		return await run;
+	}
+
+	private async handleSnapshotCreate(request: Request, manual: boolean): Promise<Response> {
+		const bucket = this.env.YAOS_BUCKET;
+		if (!bucket) return json({ status: "unavailable", reason: "R2 bucket not configured" });
+		if (this.snapshotInFlight) return json({ error: "snapshot_busy" }, 429);
+		this.snapshotInFlight = true;
+		try {
+			const cooldownKey = manual ? "snapshot:manual-next" : "snapshot:daily-next";
+			const now = Date.now();
+			const next = await this.ctx.storage.get<number>(cooldownKey);
+			if (next !== undefined && now < next) {
+				return manual ? json({ error: "snapshot_rate_limited" }, 429)
+					: json({ status: "noop", reason: "Snapshot check already ran recently" });
+			}
+			const body = await readBoundedJson(request, 4096) as { device?: string; subject?: string } | null;
+			if (!manual) {
+				const day = today();
+				if (await this.ctx.storage.get<string>("snapshot:daily-created") === day) {
+					return json({ status: "noop", reason: "Automatic snapshot already taken today" });
+				}
+				await this.ctx.storage.put(cooldownKey, now + 60_000);
+				await this.ensureDocumentLoaded();
+				const result = await this.createDailySnapshotMaybe(body?.device);
+				if (result.status === "created") await this.ctx.storage.put("snapshot:daily-created", result.index?.day ?? day);
+				return json(result);
+			}
+			// The room cooldown bounds the number of successful writers in
+			// this ledger. An exhausted writer may verify an identical backup
+			// once a minute without taking the room's next creation slot.
+			const hour = Math.floor(now / 3_600_000);
+			const subjectKey = await sha256Hex(new TextEncoder().encode(body?.subject ?? "legacy"));
+			type ManualQuota = { hour: number; counts: Record<string, number>; reuseAfter?: Record<string, number> };
+			const storedQuota = await this.ctx.storage.get<ManualQuota>("snapshot:manual-quota");
+			const quota: ManualQuota = storedQuota?.hour === hour ? storedQuota : { hour, counts: {} };
+			const used = quota.counts[subjectKey] ?? 0;
+			const exhausted = used >= 4;
+			if (exhausted) {
+				const reuseAfter = quota.reuseAfter ?? (quota.reuseAfter = {});
+				if (now < (reuseAfter[subjectKey] ?? 0)) return json({ error: "snapshot_rate_limited" }, 429);
+				reuseAfter[subjectKey] = now + 60_000;
+				await this.ctx.storage.put("snapshot:manual-quota", quota);
+			} else {
+				await this.ctx.storage.put(cooldownKey, now + 60_000);
+			}
+			await this.ensureDocumentLoaded();
+			const vaultId = this.getRoomId();
+			const previous = await getLatestSnapshotIndex(vaultId, bucket);
+			const prepared = await prepareSnapshot(this.document);
+			if (previous?.pinned && previous.fullUpdateHash === prepared.fullUpdateHash && await verifySnapshotExists(vaultId, previous, bucket)) {
+				return json({
+					status: "noop", reason: "An identical pinned snapshot already exists", snapshotId: previous.snapshotId,
+					snapshotIdenticalToLatest: true, semanticUnchanged: true,
+				});
+			}
+			if (exhausted) return json({ error: "snapshot_rate_limited" }, 429);
+			const index = await createSnapshot(this.document, vaultId, bucket, {
+				triggeredBy: body?.device, reason: "manual", pinned: true,
+				prepared,
+			});
+			quota.counts[subjectKey] = used + 1;
+			await this.ctx.storage.put("snapshot:manual-quota", quota);
+			const identical = !!previous?.fullUpdateHash && previous.fullUpdateHash === index.fullUpdateHash;
+			return json({
+				status: "created", snapshotId: index.snapshotId, index,
+				snapshotIdenticalToLatest: identical, semanticUnchanged: identical,
+			});
+		} catch (error) {
+			if (error instanceof BodyLimitError) return json({ error: "payload_too_large" }, 413);
+			if (error instanceof SnapshotQuotaError) return json({ error: "snapshot_quota_exceeded" }, 507);
+			throw error;
+		} finally {
+			this.snapshotInFlight = false;
+		}
 	}
 
 	private async executeEmergencyCompact(): Promise<{
@@ -1058,7 +1246,7 @@ export class VaultSyncServer extends YServer<Env> {
 		}));
 
 		try {
-			await this.traceRing.append(this.ctx.storage, entry);
+			await this.ctx.storage.transaction((txn) => this.traceRing.append(txn, entry));
 		} catch (err) {
 			console.error(`${LOG_PREFIX} trace persist failed:`, err);
 		}

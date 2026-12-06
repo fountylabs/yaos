@@ -36,6 +36,20 @@ export function isExcluded(path: string, patterns: string[], configDir: string):
 	return false;
 }
 
+/** Check untrusted paths before any vault API or platform normalization. */
+export function isRemotePathAllowed(path: string, patterns: string[], configDir = ".obsidian"): boolean {
+	if (typeof path !== "string" || path.length > 1024 || /[\\:*?"<>|\p{Cc}]/u.test(path)) return false;
+	const segments = path.split("/");
+	if (segments.some((part) => !part || part.length > 255 || /[. ]$/.test(part) ||
+		/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) return false;
+	// Case-insensitive and decomposing filesystems can alias otherwise distinct names.
+	const fold = (value: string) => value.normalize("NFC").toLowerCase();
+	const folded = fold(path);
+	const config = fold(configDir || ".obsidian");
+	return !isExcluded(folded, patterns.map(fold), config)
+		&& !isExcluded(folded, [], ".obsidian");
+}
+
 /**
  * Parse the comma-separated excludePatterns setting into a list of
  * trimmed, non-empty prefixes.

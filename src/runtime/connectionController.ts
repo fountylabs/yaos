@@ -292,7 +292,7 @@ export class ConnectionController {
 
 	private requestFastReconnect(reason: FastReconnectReason): void {
 		const sync = this.deps.getVaultSync();
-		if (!sync) return;
+		if (!sync || sync.usesAccessTransport) return;
 		if (sync.fatalAuthError) {
 			this.deps.log(`Fast reconnect skipped (${reason}): fatal auth (${sync.fatalAuthCode ?? "unknown"})`);
 			return;
@@ -301,7 +301,7 @@ export class ConnectionController {
 			this.deps.log(`Fast reconnect blocked (${reason}): QA offline hold is active`);
 			return;
 		}
-		if (sync.connected || sync.provider.wsconnecting) {
+		if (sync.connected || sync.connecting) {
 			return;
 		}
 
@@ -319,7 +319,7 @@ export class ConnectionController {
 			const liveSync = this.deps.getVaultSync();
 			if (!liveSync || liveSync !== sync) return;
 			if (liveSync.fatalAuthError) return;
-			if (liveSync.connected || liveSync.provider.wsconnecting) return;
+			if (liveSync.connected || liveSync.connecting) return;
 
 			this.lastFastReconnectAt = Date.now();
 			this.deps.log(`Fast reconnect triggered (${reason})`);
@@ -333,7 +333,7 @@ export class ConnectionController {
 				const currentSync = this.deps.getVaultSync();
 				if (!currentSync || currentSync !== sync) return;
 				if (currentSync.fatalAuthError) return;
-				if (currentSync.connected || currentSync.provider.wsconnecting) return;
+				if (currentSync.connected || currentSync.connecting) return;
 				void currentSync.provider.connect();
 			}, FAST_RECONNECT_JITTER_MS);
 		}, FAST_RECONNECT_DEBOUNCE_MS);

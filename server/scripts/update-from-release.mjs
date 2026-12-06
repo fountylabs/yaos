@@ -1,41 +1,34 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
-	cpSync,
+	copyFileSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
+	renameSync,
 	rmSync,
 	statSync,
-	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
-const defaultReleaseRepo = "kavinsood/yaos";
-const releaseRepo = process.env.YAOS_RELEASE_REPO?.trim() || defaultReleaseRepo;
-const releaseVersion = process.env.YAOS_RELEASE_VERSION?.trim() ?? "";
-const explicitArtifactInput =
-	process.env.YAOS_RELEASE_FILE?.trim() ?? process.env.YAOS_RELEASE_URL?.trim() ?? "";
-const artifactSource = explicitArtifactInput
-	? resolveArtifactSource(explicitArtifactInput)
-	: releaseVersion
-		? {
-				type: "remote",
-				label: `GitHub release ${releaseRepo}@${releaseVersion}`,
-				value: `https://github.com/${releaseRepo}/releases/download/${releaseVersion}/yaos-server.zip`,
-			}
-		: {
-				type: "remote",
-				label: `latest GitHub release from ${releaseRepo}`,
-				value: `https://github.com/${releaseRepo}/releases/latest/download/yaos-server.zip`,
-			};
-
+const updateOwnedPaths = ["package.json", "package-lock.json", "scripts", "tsconfig.json", "src"];
+const auxiliaryPaths = ["yaos-server-manifest.json", "wrangler.toml", "wrangler.staging.example.toml", "access-app.example.json"];
+const maxArchiveBytes = 32 * 1024 * 1024;
 const repoRoot = resolve(".");
-const tempDir = mkdtempSync(join(tmpdir(), "yaos-server-update-"));
+const input = process.env.YAOS_RELEASE_FILE?.trim();
+const expectedDigest = process.env.YAOS_RELEASE_SHA256?.trim();
+if (!input || !expectedDigest || !/^[a-f0-9]{64}$/i.test(expectedDigest)) {
+	throw new Error("Set YAOS_RELEASE_FILE to a local archive and YAOS_RELEASE_SHA256 to its independently verified SHA-256 digest.");
+}
+const inputStats = statSync(input);
+if (!inputStats.isFile() || inputStats.size > maxArchiveBytes) throw new Error("Invalid release archive file.");
+const tempDir = mkdtempSync(join(repoRoot, ".yaos-update-"));
 const zipPath = join(tempDir, "yaos-server.zip");
 const extractDir = join(tempDir, "extract");
-const protectedPrefixes = [".github", ".github/"];
+const backupDir = join(tempDir, "backup");
 
 function collectTomlArrayBindingValues(source, sectionName, keyName) {
 	const values = new Set();
@@ -121,98 +114,87 @@ function collectWranglerDriftWarnings(localWranglerPath, upstreamWranglerPath) {
 	return warnings;
 }
 
-function resolveArtifactSource(input) {
-	if (/^https?:\/\//i.test(input)) {
-		return { type: "remote", label: input, value: input };
-	}
+// Validate the full ZIP directory before reading entries or creating files.
+const extractVerifiedZip = String.raw`
+import re, stat, sys, zipfile
+archive, dest = sys.argv[1:3]
+allowed = set(sys.argv[3:])
+trees = {"scripts", "src"}
+with zipfile.ZipFile(archive) as bundle:
+    entries = bundle.infolist()
+    if len(entries) > 4096 or sum(entry.file_size for entry in entries) > 64 * 1024 * 1024:
+        raise ValueError("Release archive is too large")
+    seen = set()
+    for entry in entries:
+        name = entry.orig_filename.removesuffix("/")
+        parts = name.split("/")
+        kind = stat.S_IFMT(entry.external_attr >> 16)
+        if (parts[0] not in allowed or (len(parts) > 1 and parts[0] not in trees)
+            or name.casefold() in seen or any(not re.fullmatch(r"[a-zA-Z0-9._-]+", part) or part in {".", ".."} or part.endswith(".") for part in parts)
+            or kind not in (0, stat.S_IFDIR if entry.is_dir() else stat.S_IFREG)
+            or (entry.is_dir() and parts[0] not in trees)):
+            raise ValueError("Release archive contains an unsupported entry")
+        seen.add(name.casefold())
+    bundle.extractall(dest, entries)
+`;
 
-	const normalizedPath = input.startsWith("file://") ? new URL(input) : resolve(input);
-	const filePath = normalizedPath instanceof URL ? normalizedPath : normalizedPath;
-	if (!existsSync(filePath)) {
-		throw new Error(`Local YAOS server artifact was not found: ${filePath}`);
-	}
-	return { type: "local", label: String(filePath), value: String(filePath) };
+function assertRegularTree(path) {
+	const info = lstatSync(path, { throwIfNoEntry: false });
+	if (!info) return;
+	if (info.isFile()) return;
+	if (!info.isDirectory()) throw new Error(`Unsupported file type in update path: ${path}`);
+	for (const child of readdirSync(path)) assertRegularTree(join(path, child));
 }
 
-async function stageArtifactZip() {
-	if (artifactSource.type === "local") {
-		console.log(`Using local YAOS server artifact from ${artifactSource.label}`);
-		cpSync(artifactSource.value, zipPath);
-		return;
-	}
-
-	console.log(`Downloading YAOS server artifact from ${artifactSource.label}`);
-	const response = await fetch(artifactSource.value, {
-		redirect: "follow",
-		headers: {
-			"User-Agent": "yaos-server-updater",
-		},
+let retainBackup = false;
+try {
+	copyFileSync(input, zipPath);
+	if (statSync(zipPath).size > maxArchiveBytes) throw new Error("Release archive is too large");
+	const digest = createHash("sha256").update(readFileSync(zipPath)).digest("hex");
+	if (digest !== expectedDigest.toLowerCase()) throw new Error("Release archive SHA-256 mismatch");
+	execFileSync("python3", ["-c", extractVerifiedZip, zipPath, extractDir, ...updateOwnedPaths, ...auxiliaryPaths], {
+		stdio: "inherit",
 	});
-	if (!response.ok) {
-		const baseMessage = `Download failed (${response.status}) for ${artifactSource.value}`;
-		if (response.status === 404) {
-			throw new Error(
-				[
-					baseMessage,
-					"Expected release assets were not found.",
-					"Make sure the selected release includes BOTH 'yaos-server.zip' and 'update-manifest.json'.",
-					`release_repo=${releaseRepo}${releaseVersion ? ` version=${releaseVersion}` : " version=latest"}`,
-				].join(" "),
-			);
-		}
-		throw new Error(baseMessage);
+	const manifest = JSON.parse(readFileSync(join(extractDir, "yaos-server-manifest.json"), "utf8"));
+	if (!Array.isArray(manifest.updateOwnedPaths) || manifest.updateOwnedPaths.length !== updateOwnedPaths.length
+		|| !updateOwnedPaths.every((path) => manifest.updateOwnedPaths.includes(path))) {
+		throw new Error("Release manifest does not match the approved update paths.");
 	}
-	writeFileSync(zipPath, Buffer.from(await response.arrayBuffer()));
+
+	for (const path of updateOwnedPaths) {
+		const source = lstatSync(join(extractDir, path));
+		if ((path === "scripts" || path === "src") ? !source.isDirectory() : !source.isFile()) {
+			throw new Error(`Unexpected release entry type: ${path}`);
+		}
+		assertRegularTree(join(repoRoot, path));
+	}
+
+	for (const warning of collectWranglerDriftWarnings(join(repoRoot, "wrangler.toml"), join(extractDir, "wrangler.toml"))) {
+		console.warn(`Wrangler configuration requires review: ${warning}`);
+	}
+
+	mkdirSync(backupDir);
+	const moved = [];
+	const installed = [];
+	try {
+		for (const path of updateOwnedPaths) {
+			const destination = join(repoRoot, path);
+			if (existsSync(destination)) {
+				renameSync(destination, join(backupDir, path));
+				moved.push(path);
+			}
+			renameSync(join(extractDir, path), destination);
+			installed.push(path);
+		}
+	} catch (error) {
+		retainBackup = true;
+		for (const path of installed) renameSync(join(repoRoot, path), join(extractDir, path));
+		for (const path of moved) renameSync(join(backupDir, path), join(repoRoot, path));
+		retainBackup = false;
+		throw error;
+	}
+	console.log(`Applied verified YAOS server archive ${digest}. Review the diff before committing.`);
+} finally {
+	if (!retainBackup) rmSync(tempDir, { recursive: true, force: true });
+	else console.error(`Recovery files retained in ${backupDir}`);
 }
-
-async function main() {
-	await stageArtifactZip();
-	mkdirSync(extractDir, { recursive: true });
-	execFileSync("unzip", ["-q", zipPath, "-d", extractDir], { stdio: "inherit" });
-
-	const manifestPath = join(extractDir, "yaos-server-manifest.json");
-	const rawManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-	if (!Array.isArray(rawManifest.updateOwnedPaths)) {
-		throw new Error("Artifact manifest is missing updateOwnedPaths");
-	}
-	const wranglerWarnings = collectWranglerDriftWarnings(
-		join(repoRoot, "wrangler.toml"),
-		join(extractDir, "wrangler.toml"),
-	);
-	if (wranglerWarnings.length > 0) {
-		console.warn("WARNING: wrangler.toml drift detected relative to this release:");
-		for (const warning of wranglerWarnings) {
-			console.warn(`  - ${warning}`);
-		}
-		console.warn("Update completed, but your Cloudflare bindings may need manual wrangler.toml edits.");
-	}
-
-	for (const relativePath of rawManifest.updateOwnedPaths) {
-		if (typeof relativePath !== "string" || !relativePath) {
-			throw new Error(`Invalid update-owned path in artifact: ${String(relativePath)}`);
-		}
-		if (protectedPrefixes.some((prefix) => relativePath === prefix || relativePath.startsWith(prefix))) {
-			console.log(`Skipping protected path ${relativePath}`);
-			continue;
-		}
-		const sourcePath = join(extractDir, relativePath);
-		const targetPath = join(repoRoot, relativePath);
-		rmSync(targetPath, { recursive: true, force: true });
-		const sourceStats = statSync(sourcePath);
-		if (sourceStats.isDirectory()) {
-			cpSync(sourcePath, targetPath, { recursive: true });
-		} else {
-			mkdirSync(dirname(targetPath), { recursive: true });
-			cpSync(sourcePath, targetPath);
-		}
-		console.log(`Updated ${relativePath}`);
-	}
-
-	console.log(
-		`Applied YAOS server artifact${rawManifest.serverVersion ? ` ${rawManifest.serverVersion}` : ""}`,
-	);
-}
-
-await main().finally(() => {
-	rmSync(tempDir, { recursive: true, force: true });
-});

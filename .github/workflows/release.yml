@@ -41,22 +41,23 @@ jobs:
             exit 1
           fi
 
-      - name: Attest plugin release assets
+      - name: Attest release assets
         uses: actions/attest@v4
         with:
           subject-path: |
             main.js
             manifest.json
             styles.css
+            dist/release-assets/yaos-server.zip
 
       - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          zip yaos.zip main.js manifest.json styles.css
+          zip yaos-access.zip main.js manifest.json styles.css
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" \
-              yaos.zip \
+              yaos-access.zip \
               dist/release-assets/yaos-server.zip \
               dist/release-assets/update-manifest.json \
               main.js \
@@ -67,7 +68,7 @@ jobs:
             gh release create "$GITHUB_REF_NAME" \
               --title "$GITHUB_REF_NAME" \
               --generate-notes \
-              yaos.zip \
+              yaos-access.zip \
               dist/release-assets/yaos-server.zip \
               dist/release-assets/update-manifest.json \
               main.js \

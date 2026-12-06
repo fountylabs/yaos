@@ -106,6 +106,7 @@ const vaultSync = {
 };
 
 const diskMirror = {
+	hasPreservedMove: () => false,
 	flushWrite: async () => { flushWriteCalls++; },
 	flushOpenPath: async () => {},
 	shouldSuppressModify: async () => false,

@@ -33,8 +33,9 @@
  */
 
 import * as Y from "yjs";
-import type { App } from "obsidian";
+import { type App, type TAbstractFile, TFile } from "obsidian";
 import { DiskMirror } from "../../src/sync/diskMirror";
+import { isMarkdownConflictArtifactPath, markdownConflictArtifactPath } from "../../src/sync/markdownConflictArtifact";
 import type { EditorBindingManager } from "../../src/sync/editorBinding";
 import type { VaultSync } from "../../src/sync/vaultSync";
 import { partialOf } from "../mocks/productFixture.ts";
@@ -63,7 +64,11 @@ const s = suite("disk-mirror-observer");
 const FILE_PATH = "notes/test.md";
 const FILE_ID = "file-001";
 
-function makeHarness() {
+function makeHarness(
+	isPathSyncable: (path: string) => boolean = () => true,
+	app: Partial<App> = {},
+	getMaxFileBytes?: () => number,
+) {
 	const doc = new Y.Doc();
 	const meta = doc.getMap<{ path: string; deleted?: boolean }>("meta");
 	const ytext = doc.getText("content");
@@ -84,7 +89,10 @@ function makeHarness() {
 		// `undefined`, not `null`: that is what VaultSync.getFileIdForText returns
 		// on a miss, and DiskMirror's caller tests it for truthiness either way.
 		getFileIdForText: (text: Y.Text) => (text === ytext ? FILE_ID : undefined),
-		idToText: { entries: () => new Map([[FILE_ID, ytext]]).entries() },
+		idToText: {
+			entries: () => new Map([[FILE_ID, ytext]]).entries(),
+			get: (id) => id === FILE_ID ? ytext : undefined,
+		},
 		isFileMetaDeleted: (m: unknown) => isFileMetaDeletedValue(m),
 		// The harness uses the production-style deep semantic observer so nested
 		// Y.Map field mutations reach DiskMirror through the same dual-read path.
@@ -110,13 +118,16 @@ function makeHarness() {
 
 	const fakeEditorBindings = partialOf<EditorBindingManager>({
 		getLastEditorActivityForPath: () => null,
+		unbindByPath: () => {},
 	});
 
 	const fakeApp = partialOf<App>({
 		workspace: { getActiveViewOfType: () => null },
+		...app,
 	});
 
-	const mirror = new DiskMirror(fakeApp, fakeVaultSync, fakeEditorBindings, false);
+	const mirror = new DiskMirror(fakeApp, fakeVaultSync, fakeEditorBindings, false,
+		undefined, undefined, undefined, undefined, [], undefined, isPathSyncable, getMaxFileBytes);
 
 	return { doc, ytext, fakeProvider, meta, mirror };
 }
@@ -257,5 +268,120 @@ s.section("Test 5: mixed cycle — recovery then provider — only provider trig
 
 	clearTimers(mirror);
 	doc.destroy();
+}
+s.section("Excluded Markdown stays outside the remote disk pipeline");
+{
+	const { doc, ytext, fakeProvider, mirror } = makeHarness(() => false);
+	mirror.startMapObservers();
+	doc.transact(() => ytext.insert(0, "remote text"), fakeProvider);
+	s.check(debounceTimerCount(mirror) === 0, "remote note update schedules no write");
+	await mirror.flushWrite(FILE_PATH);
+	await mirror["handleRemoteRename"](FILE_PATH, "notes/also-excluded.md", FILE_ID);
+	await mirror["handleRemoteDelete"](FILE_PATH);
+	s.check(writeQueueSize(mirror) === 0, "reconciliation, rename and delete skip before touching the vault");
+	doc.destroy();
+}
+s.section("Remote rename across the receiver's exclusion boundary");
+for (const locallyModified of [false, true]) {
+	const files = new Map<string, TAbstractFile>([[FILE_PATH, new TFile()]]);
+	const contents = new Map([[FILE_PATH, locallyModified ? "unsynced edit" : "synced note"]]);
+	let blockCopy = false;
+	let maxFileBytes = 1024;
+	const excludedPath = "private/note.md";
+	const { doc, ytext, mirror } = makeHarness((path) => path !== excludedPath, partialOf<App>({
+		vault: {
+			getAbstractFileByPath: (path) => {
+				if (path === excludedPath) throw new Error("Excluded path reached the vault");
+				return files.get(path) ?? null;
+			},
+			read: async () => contents.get(FILE_PATH) ?? "",
+			copy: async (file, target) => {
+				if (blockCopy) throw new Error("Conflict file cannot be copied");
+				files.set(target, new TFile());
+				contents.set(target, contents.get(FILE_PATH) ?? "");
+				return file;
+			},
+			process: async (_file, update) => {
+				const next = update(contents.get(FILE_PATH) ?? "");
+				contents.set(FILE_PATH, next);
+				return next;
+			},
+			create: async (path, content) => {
+				const newFile = new TFile();
+				files.set(path, newFile);
+				contents.set(path, content);
+				return newFile;
+			},
+			modify: async (_file, content) => { contents.set(FILE_PATH, content); },
+			createFolder: async () => { throw new Error("Fixture folder should already exist"); },
+		},
+		fileManager: {
+			trashFile: async () => {
+				files.delete(FILE_PATH);
+				contents.delete(FILE_PATH);
+			},
+		},
+	}), () => maxFileBytes);
+	files.set("notes", new TFile());
+	ytext.insert(0, "synced note");
+	await mirror["handleRemoteRename"](FILE_PATH, excludedPath, FILE_ID);
+	s.check(files.has(FILE_PATH) === locallyModified, "only an unchanged replica is trashed");
+	s.check(mirror.isPreservedUnresolved(FILE_PATH) === locallyModified, "local changes stay on disk without automatic re-import");
+	if (locallyModified) {
+		await mirror["handleRemoteDelete"](FILE_PATH, { baselineText: "synced note" });
+		s.check(mirror.hasPreservedMove(FILE_PATH), "a shared tombstone leaves the preserved copy local");
+		await mirror["handleRemoteRename"](FILE_PATH, "notes/renamed.md", FILE_ID);
+		s.check(contents.get(FILE_PATH) === "unsynced edit", "a shared rename leaves the preserved copy at its own path");
+		clearTimers(mirror);
+	}
+	await mirror["handleRemoteRename"](excludedPath, FILE_PATH, FILE_ID);
+	s.check(debounceTimerCount(mirror) === 1, "move into an allowed folder queues the destination");
+	if (locallyModified) {
+		maxFileBytes = 6;
+		s.check(!await mirror.canRestorePreservedMove(FILE_PATH, "界界界"), "snapshot preflight enforces the byte limit");
+		await mirror.flushWrite(FILE_PATH, true);
+		s.check(contents.get(FILE_PATH) === "unsynced edit" && contents.size === 1, "size rejection leaves the original copy in place");
+		maxFileBytes = 1024;
+		const malformed = "---\ninvalid: true\n";
+		s.check(!await mirror.canRestorePreservedMove(FILE_PATH, malformed), "snapshot preflight rejects unsafe frontmatter");
+		ytext.delete(0, ytext.length);
+		ytext.insert(0, malformed);
+		await mirror.flushWrite(FILE_PATH, true);
+		s.check(contents.get(FILE_PATH) === "unsynced edit" && contents.size === 1, "frontmatter rejection keeps the copy in place");
+		ytext.delete(0, ytext.length);
+		ytext.insert(0, "synced note");
+		blockCopy = true;
+		await mirror.flushWrite(FILE_PATH, true);
+		s.check(contents.get(FILE_PATH) === "unsynced edit" && mirror.hasPreservedMove(FILE_PATH), "a failed conflict copy leaves the original bytes and marker intact");
+		blockCopy = false;
+	}
+	await mirror.flushWrite(FILE_PATH, true);
+	s.check(contents.get(FILE_PATH) === "synced note", "the returning shared note is written at its path");
+	if (locallyModified) {
+		const artifact = Array.from(contents.keys()).find(isMarkdownConflictArtifactPath);
+		s.check(!!artifact && contents.get(artifact) === "unsynced edit", "the unsynced edit is copied to a local-only conflict note");
+		s.check(!mirror.hasPreservedMove(FILE_PATH), "the replacement shared note is no longer guarded by the old marker");
+		ytext.insert(ytext.length, " updated");
+		await mirror.flushWrite(FILE_PATH, true);
+		s.check(contents.get(FILE_PATH) === "synced note updated", "later updates reach the replacement shared note");
+		mirror.recordPreservedUnresolved(FILE_PATH, "remote-move-local-copy");
+		files.delete(FILE_PATH);
+		contents.delete(FILE_PATH);
+		s.check(mirror.releasePreservedMove(FILE_PATH), "a local removal releases the marker and queues the shared note");
+		await mirror.flushWrite(FILE_PATH, true);
+		s.check(contents.get(FILE_PATH) === "synced note updated", "the shared note is recreated after the local-only copy is gone");
+	}
+	clearTimers(mirror);
+	doc.destroy();
+}
+s.section("Unicode conflict names fit within the filesystem component limit");
+{
+	const title = "🌱".repeat(60);
+	const base = markdownConflictArtifactPath(`notes/${title}.md`, "界".repeat(30), "disk");
+	const lastCandidate = `${base.slice(0, -3)} 100.md`;
+	const filename = lastCandidate.split("/").pop() ?? "";
+	s.check(new TextEncoder().encode(filename).byteLength <= 255, "byte limit includes Unicode and the collision counter");
+	s.check(isMarkdownConflictArtifactPath(lastCandidate), "long Unicode names still classify as local-only artifacts");
+	s.check(!filename.includes("�") && !/[\uD800-\uDFFF]/u.test(filename), "UTF-8 truncation keeps whole characters");
 }
 await s.done();
