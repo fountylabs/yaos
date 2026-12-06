@@ -693,9 +693,11 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			const source = `${this.app.vault.configDir}/plugins/yaos/data.json`;
 			const parsed: unknown = JSON.parse(await this.app.vault.adapter.read(source));
 			const imported = importLegacyYaosSettings(parsed);
-			if (this.vaultSync || this.settings.host || this.settings.token) return;
+			if (this.teardownLifecycle.isClosing || this.vaultSync || this.settings.host || this.settings.token) return;
 			obsidianSecretStore(this.app.secretStorage).set(YAOS_TOKEN_SECRET_ID, imported.token);
-			await this.saveData({ ...imported, token: "", tokenSecretId: YAOS_TOKEN_SECRET_ID });
+			const settings = { ...imported, tokenSecretId: YAOS_TOKEN_SECRET_ID };
+			this.hydrateSettings(settings, { ...settings, token: "" });
+			await this.persistPluginState();
 			new Notice("Original YAOS settings imported. Reload YAOS Access, then sign in with Cloudflare Access.");
 		} catch {
 			new Notice("Import could not read a compatible original YAOS profile. The original data is still available.");
@@ -2158,8 +2160,14 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				? obsidianSecretStore(this.app.secretStorage).get(YAOS_TOKEN_SECRET_ID) ?? ""
 				: "";
 		}
-		const data = persistedState;
-		this.persistedState = persistedState;
+		const migrateBlobQueue = this.hydrateSettings(settings, persistedState);
+		if (migrated || migrateSharedToken || migrateBlobQueue) {
+			await this.persistPluginState();
+		}
+	}
+
+	private hydrateSettings(settings: VaultSyncSettings, data: PersistedPluginState): boolean {
+		this.persistedState = data;
 		this.settings = settings;
 		// Load disk index from plugin data (stored under _diskIndex key)
 		if (data && typeof data._diskIndex === "object" && data._diskIndex !== null) {
@@ -2198,9 +2206,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		this.capabilityUpdateService?.hydratePersistedCaches(cachedCapabilities, cachedUpdateManifest);
 		this.frontmatterQuarantineEntries = readPersistedFrontmatterQuarantine(data?._frontmatterQuarantine);
 		this.refreshPersistedState();
-		if (migrated || migrateSharedToken || migrateBlobQueue) {
-			await this.persistPluginState();
-		}
+		return migrateBlobQueue;
 	}
 
 	async saveSettings(reason = "settings-save") {
