@@ -84,7 +84,10 @@ function makeHarness(isPathSyncable: (path: string) => boolean = () => true, app
 		// `undefined`, not `null`: that is what VaultSync.getFileIdForText returns
 		// on a miss, and DiskMirror's caller tests it for truthiness either way.
 		getFileIdForText: (text: Y.Text) => (text === ytext ? FILE_ID : undefined),
-		idToText: new Map([[FILE_ID, ytext]]),
+		idToText: {
+			entries: () => new Map([[FILE_ID, ytext]]).entries(),
+			get: (id) => id === FILE_ID ? ytext : undefined,
+		},
 		isFileMetaDeleted: (m: unknown) => isFileMetaDeletedValue(m),
 		// The harness uses the production-style deep semantic observer so nested
 		// Y.Map field mutations reach DiskMirror through the same dual-read path.

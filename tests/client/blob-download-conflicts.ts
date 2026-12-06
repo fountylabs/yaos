@@ -258,7 +258,7 @@ s.section("Uppercase .MD attachments can be downloaded and deleted");
 	await runDownload(manager, path, data);
 	s.check(files.has(path), "uppercase .MD attachment materializes");
 	fileManager.trashFile = async (file) => { files.delete(file.path); };
-	await manager["handleRemoteDelete"](path, manager["hashCache"][path]?.hash);
+	await manager["handleRemoteDelete"](path, manager["hashCache"][path]?.hash ?? null);
 	s.check(!files.has(path), "uppercase .MD attachment is removed by remote delete");
 }
 
