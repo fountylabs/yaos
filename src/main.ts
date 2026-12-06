@@ -847,10 +847,10 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				this.vaultSync,
 				this.app.workspace,
 				this.settings.debug,
+				(path) => this.isMarkdownPathSyncable(path) && !this.diskMirror?.hasPreservedMove(path),
 				(source, msg, details) => this.trace(source, msg, details),
 				(event) => this.recordFlightPathEvent(event),
 				bindingPropagationGate,
-				(path) => this.diskMirror?.hasPreservedMove(path) ?? false,
 			);
 
 			// 3. Global CM6 extension.

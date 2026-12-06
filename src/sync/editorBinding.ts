@@ -2,7 +2,7 @@ import { Compartment, type Extension } from "@codemirror/state";
 import { EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { yCollab, ySyncFacet } from "y-codemirror.next";
 import * as Y from "yjs";
-import { editorInfoField, MarkdownView, Notice, type MarkdownFileInfo, type Workspace } from "obsidian";
+import { editorInfoField, MarkdownView, Notice, type MarkdownFileInfo, type TFile, type Workspace } from "obsidian";
 import type { VaultSync } from "./vaultSync";
 import { applyDiffToYText } from "./diff";
 import type { TraceRecord } from "../observability/traceContext";
@@ -151,10 +151,10 @@ export class EditorBindingManager {
 		private vaultSync: VaultSync,
 		private readonly workspace: Workspace,
 		debug: boolean,
+		private readonly canBindPath: (path: string) => boolean,
 		private trace?: TraceRecord,
 		private recordFlightPathEvent?: (event: ProductFlightPathEventInput) => void,
 		private readonly bindingPropagationGate?: BindingPropagationGate,
-		private readonly hasPreservedMove: (path: string) => boolean = () => false,
 	) {
 		this.debug = debug;
 		// Register the reconfigure hook so the harness can trigger CM extension
@@ -211,11 +211,8 @@ export class EditorBindingManager {
 	 */
 	bind(view: MarkdownView, deviceName: string): void {
 		this.lastDeviceName = deviceName;
-		const file = view.file;
+		const file = this.getSyncableFile(view);
 		if (!file) return;
-
-		// Only bind .md files
-		if (!file.path.endsWith(".md")) return;
 
 		const leafId = view.leaf.id ?? file.path;
 		const cm = this.getCmView(view);
@@ -296,9 +293,8 @@ export class EditorBindingManager {
 
 	repair(view: MarkdownView, deviceName: string, reason: string): boolean {
 		this.lastDeviceName = deviceName;
-		const file = view.file;
+		const file = this.getSyncableFile(view);
 		if (!file) return false;
-		if (!file.path.endsWith(".md")) return false;
 
 		const leafId = view.leaf.id ?? file.path;
 		const cm = this.getCmView(view);
@@ -356,9 +352,8 @@ export class EditorBindingManager {
 
 	heal(view: MarkdownView, deviceName: string, reason: string): boolean {
 		this.lastDeviceName = deviceName;
-		const file = view.file;
+		const file = this.getSyncableFile(view);
 		if (!file) return false;
-		if (!file.path.endsWith(".md")) return false;
 
 		const target = this.resolveBindingTarget(
 			view,
@@ -406,7 +401,7 @@ export class EditorBindingManager {
 
 	rebind(view: MarkdownView, deviceName: string, reason: string): void {
 		this.lastDeviceName = deviceName;
-		const file = view.file;
+		const file = this.getSyncableFile(view);
 		if (!file) return;
 		if (this.isHardTombstonedPath(file.path)) {
 			this.handleTombstonedBinding(view, `rebind:${reason}`);
@@ -1408,13 +1403,25 @@ export class EditorBindingManager {
 		return null;
 	}
 
+	private getSyncableFile(view: MarkdownView): TFile | null {
+		const file = view.file;
+		if (!file) return null;
+		if (this.canBindPath(file.path)) return file;
+
+		// The same editor can be reused from a shared tab. Remove its old
+		// binding before looking up CodeMirror or seeding a CRDT file.
+		this.clearCmResolveRetry(view.leaf.id ?? file.path);
+		this.unbind(view);
+		return null;
+	}
+
 	private resolveBindingTarget(
 		view: MarkdownView,
 		deviceName: string,
 		reason: string,
 	): BindingTarget | null {
 		const file = view.file;
-		if (!file || this.hasPreservedMove(file.path)) return null;
+		if (!file) return null;
 
 		const existingText = this.vaultSync.getTextForPath(file.path);
 		if (existingText) {

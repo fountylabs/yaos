@@ -1,6 +1,10 @@
-import { MarkdownView, type TFile, type Workspace } from "obsidian";
+import { MarkdownView, type TFile, type Workspace, type WorkspaceLeaf } from "obsidian";
+import type { EditorView } from "@codemirror/view";
+import type { UndoManager } from "yjs";
 import { EditorBindingManager } from "../../src/sync/editorBinding";
+import { markdownConflictArtifactPath } from "../../src/sync/markdownConflictArtifact";
 import type { VaultSync } from "../../src/sync/vaultSync";
+import { isMarkdownSyncable } from "../../src/types";
 import { partialOf } from "../mocks/productFixture.ts";
 import { readSource, suite } from "../harness.ts";
 
@@ -269,6 +273,7 @@ s.section("Test 9: active-view checks use the public Workspace API");
 		partialOf<VaultSync>({}),
 		workspace,
 		false,
+		() => true,
 	);
 	const active = partialOf<MarkdownView>({
 		file: partialOf<TFile>({ path: "active.md" }),
@@ -304,5 +309,51 @@ s.section("Test 9: active-view checks use the public Workspace API");
 		stripComments(bindingSource).match(/getActiveViewOfType\(MarkdownView\)/g)?.length ?? 0;
 	s.check(activeViewCalls === 2, "both active-view decisions use getActiveViewOfType");
 	s.check(!bindingSource.includes(".activeLeaf"), "deprecated activeLeaf is absent");
+}
+
+s.section("Opening a local-only note in a shared leaf removes the old binding");
+{
+	let crdtLookups = 0;
+	let unbound = 0;
+	const manager = new EditorBindingManager(
+		partialOf<VaultSync>({
+			getTextForPath: () => {
+				crdtLookups++;
+				return null;
+			},
+		}),
+		partialOf<Workspace>({}),
+		false,
+		(path) => isMarkdownSyncable(path, ["Local/"], ".obsidian"),
+	);
+	const leafId = "reused-leaf";
+	const leaf = partialOf<WorkspaceLeaf>({ id: leafId });
+	const localPaths = [
+		markdownConflictArtifactPath("shared.md", "Android", "disk"),
+		"Local/private.md",
+		"UPPERCASE.MD",
+	];
+
+	for (const path of localPaths) {
+		const view = partialOf<MarkdownView>({ leaf, file: partialOf<TFile>({ path }) });
+		manager["bindings"].set(leafId, {
+			view,
+			path: "shared.md",
+			cm: partialOf<EditorView>({ dispatch: () => { unbound++; } }),
+			cmId: "cm-1",
+			undoManager: partialOf<UndoManager>({ destroy: () => {} }),
+			lastBoundAt: "",
+			lastBoundAtMs: 0,
+			lastEditorChangeAtMs: 0,
+			settleWindowMs: 0,
+		});
+		manager.bind(view, "Android");
+		s.check(!manager.isBound("shared.md"), `old binding removed when opening "${path}"`);
+		manager.repair(view, "Android", "validate");
+		manager.heal(view, "Android", "manual");
+		manager.rebind(view, "Android", "retry");
+	}
+	s.check(unbound === localPaths.length, "each previous collab extension is removed");
+	s.check(crdtLookups === 0, "open and recovery paths never look up local-only notes in the CRDT");
 }
 await s.done();
