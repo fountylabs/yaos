@@ -1,8 +1,10 @@
-import { obsidianRequest } from "../utils/http";
+import { scopedHttp } from "../utils/http";
 
 export interface ServerCapabilities {
 	claimed: boolean;
-	authMode: "env" | "claim" | "unclaimed";
+	authMode: "env" | "claim" | "unclaimed" | "access-plus-yaos";
+	applicationAuthMode?: "env" | "claim" | "unclaimed";
+	httpSync?: { protocolVersion: number; maxUpdateBytes: number; maxWaitMs: number };
 	attachments: boolean;
 	snapshots: boolean;
 	maxBlobUploadBytes?: number;
@@ -17,15 +19,9 @@ export interface ServerCapabilities {
 	updateRepoBranch?: string | null;
 }
 
-export async function fetchServerCapabilities(host: string, token?: string): Promise<ServerCapabilities> {
-	const base = host.replace(/\/$/, "");
-	const res = await obsidianRequest({
-		url: `${base}/api/capabilities`,
-		method: "GET",
-		headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+export async function fetchServerCapabilities(host: string, token = ""): Promise<ServerCapabilities> {
+	return await scopedHttp(host, "/api/capabilities", token, {}, async (response) => {
+		if (!response.ok) throw new Error(`capabilities request failed (${response.status})`);
+		return await response.json() as ServerCapabilities;
 	});
-	if (res.status !== 200) {
-		throw new Error(`capabilities request failed (${res.status})`);
-	}
-	return res.json as ServerCapabilities;
 }

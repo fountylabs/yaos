@@ -48,3 +48,9 @@ export function appendTraceParams(url: string, trace?: TraceHttpContext): string
 	target.searchParams.set("boot", trace.bootId);
 	return target.toString();
 }
+
+export function appendTracePath(path: string, trace?: TraceHttpContext): string {
+	if (!trace) return path;
+	const target = new URL(appendTraceParams(`https://yaos.invalid${path}`, trace));
+	return target.pathname + target.search;
+}

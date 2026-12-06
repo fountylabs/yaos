@@ -1,12 +1,12 @@
 import { type App } from "obsidian";
 import type { TraceLoggerPort, TraceLoggerConfig } from "../observability/traceLogger";
 import {
-	appendTraceParams,
+	appendTracePath,
 	type TraceEventDetails,
 	type TraceHttpContext,
 } from "../observability/traceContext";
 import type { VaultSyncSettings } from "../settings";
-import { obsidianRequest } from "../utils/http";
+import { scopedHttp } from "../utils/http";
 
 interface TraceRuntimeDeps {
 	app: App;
@@ -177,25 +177,14 @@ export class TraceRuntimeController {
 		try {
 			const host = settings.host.replace(/\/$/, "");
 			const roomId = settings.vaultId;
-			const url = appendTraceParams(
-				`${host}/vault/${encodeURIComponent(roomId)}/debug/recent`,
+			const path = appendTracePath(
+				`/vault/${encodeURIComponent(roomId)}/debug/recent`,
 				this.httpContext,
 			);
-			const res = await obsidianRequest({
-				url,
-				method: "GET",
-				headers: {
-					Authorization: `Bearer ${settings.token}`,
-				},
+			const payload = await scopedHttp(host, path, settings.token.trim(), {}, async (response) => {
+				if (!response.ok) throw new Error(`server debug fetch failed (${response.status})`);
+				return await response.json() as { recent?: unknown[]; roomId?: unknown };
 			});
-			if (res.status !== 200) {
-				throw new Error(`server debug fetch failed (${res.status})`);
-			}
-
-			const payload = res.json as {
-				recent?: unknown[];
-				roomId?: unknown;
-			};
 			if (typeof payload.roomId === "string" && payload.roomId !== roomId) {
 				throw new Error(
 					`server debug fetch returned mismatched room (${payload.roomId})`,

@@ -34,7 +34,6 @@ import {
 	FrontmatterGuardCoordinator,
 } from "./sync/frontmatterGuardCoordinator";
 import { createSocketTicketCache, isTicketEndpointUnsupported } from "./sync/socketTicket";
-import { accessFetch } from "./auth/accessHttp";
 import { importLegacyYaosSettings } from "./migrations/accessSettings";
 import {
 	type DiskIndex,
@@ -96,6 +95,10 @@ import { installTelemetryRuntime, type TelemetryRuntimeHandle } from "./telemetr
 import type { SyncReadPort, TelemetryRuntimeHost } from "./telemetry/telemetryRuntimeHost";
 import type { EngineControlPort, DiskIngestPort } from "./runtime/engineControlPort";
 import type { BindingPropagationGate } from "./sync/editorBinding";
+import { AccessAuth, type AccessState } from "./auth/accessAuth";
+import { AccessError, accessFetch, installAccessHttp } from "./auth/accessHttp";
+import { ACCESS_CALLBACK_ACTION, httpsOrigin } from "./auth/accessProvider";
+import { obsidianSecretStore } from "./auth/secretStore";
 
 // Build-time constant injected by esbuild.
 //   production build (main.js):          define __YAOS_QA_HARNESS_ENABLED__ = false
@@ -103,6 +106,9 @@ import type { BindingPropagationGate } from "./sync/editorBinding";
 // When false, esbuild dead-code-eliminates all blocks gated on this constant.
 // The declare tells TypeScript the type; the actual value comes from the esbuild define.
 declare const __YAOS_QA_HARNESS_ENABLED__: boolean;
+
+const YAOS_TOKEN_SECRET_ID = "yaos-access-sync-token";
+const SETUP_ACTION = "yaos-access";
 
 type PersistedPluginState = Partial<VaultSyncSettings> & {
 	_diskIndex?: DiskIndex;
@@ -118,6 +124,7 @@ type PersistedPluginState = Partial<VaultSyncSettings> & {
 	 */
 	_lastDiskIndexPersistedAt?: number;
 	_blobQueue?: BlobQueueSnapshot;
+	_blobQueuesByProfile?: Record<string, BlobQueueSnapshot>;
 	_serverCapabilitiesCache?: PersistedServerCapabilitiesCache;
 	_updateManifestCache?: PersistedUpdateManifestCache;
 	_frontmatterQuarantine?: FrontmatterQuarantineEntry[];
@@ -141,6 +148,9 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	private snapshotService: SnapshotService | null = null;
 	private reconciliationController!: ReconciliationController;
 	private setupLinkController: SetupLinkController | null = null;
+	private accessAuth: AccessAuth | null = null;
+	private accessSettingsGeneration = 0;
+	private accessSettingsTab: VaultSyncSettingTab | null = null;
 	private traceRuntime: TraceRuntimeController | null = null;
 	/** Debug runtime handle — null unless debug mode installed it at startup. */
 	private lab: TelemetryRuntimeHandle | null = null;
@@ -212,7 +222,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	private blobHashCache: BlobHashCache = {};
 
 	/** Persisted blob queue snapshot for crash resilience. */
-	private savedBlobQueue: BlobQueueSnapshot | null = null;
+	private activeBlobQueueProfile = "";
 	private preservedUnresolvedEntries: PreservedUnresolvedEntry[] = [];
 	private persistedState: PersistedPluginState = {};
 	private persistWriteChain: Promise<void> = Promise.resolve();
@@ -225,6 +235,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 
 	private capabilityUpdateService: CapabilityUpdateService | null = null;
 	private commandsRegistered = false;
+	private vaultEventsRegistered = false;
 	private idbDegradedHandled = false;
 	private frontmatterGuardCoordinator!: FrontmatterGuardCoordinator;
 	private frontmatterQuarantineEntries: FrontmatterQuarantineEntry[] = [];
@@ -397,6 +408,16 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			name: "Import original YAOS settings and local recovery state",
 			callback: () => { void this.importOriginalSettings(); },
 		});
+		this.accessAuth = new AccessAuth({
+			secrets: obsidianSecretStore(this.app.secretStorage),
+			openBrowser: (url) => { window.open(url, "_blank", "noopener,noreferrer"); },
+			onGrantLost: () => this.onAccessGrantLost(),
+			onSignInExpired: () => this.accessSettingsTab?.update(),
+		});
+		this.register(installAccessHttp(this.accessAuth, () => this.settings.token.trim()));
+		this.registerObsidianProtocolHandler(ACCESS_CALLBACK_ACTION, (params) => {
+			void this.handleAccessCallback(params);
+		});
 		this.applyRuntimeSettings("load-settings");
 		this.frontmatterGuardCoordinator = new FrontmatterGuardCoordinator({
 			isFrontmatterGuardEnabled: () => this.settings.frontmatterGuardEnabled,
@@ -434,13 +455,8 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			getSettings: () => this.settings,
 			isMarkdownPathSyncable: (path) => this.isMarkdownPathSyncable(path),
 			updateSettings: (mutator, reason) => this.updateSettings(mutator, reason),
-			refreshServerCapabilities: (reason) => this.refreshServerCapabilities(reason),
-			hasSyncRuntime: () => this.vaultSync !== null,
-			initSync: () => {
-				void this.initSync();
-			},
 		});
-		this.registerObsidianProtocolHandler("yaos", (params) => {
+		this.registerObsidianProtocolHandler(SETUP_ACTION, (params) => {
 			void this.setupLinkController?.handleSetupLink(params);
 		});
 
@@ -577,13 +593,18 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			refreshStatusBar: () => this.refreshStatusBar(),
 			log: (message) => this.log(message),
 		});
-		this.attachmentOrchestrator.hydrateSavedQueue(this.savedBlobQueue);
-		this.savedBlobQueue = null;
 		if (generatedVaultId) {
 			this.log(`Generated vault ID: ${this.settings.vaultId}`);
 		}
 
-		this.addSettingTab(new VaultSyncSettingTab(this.app, this, this));
+		this.accessSettingsTab = new VaultSyncSettingTab(this.app, this, this);
+		this.addSettingTab(this.accessSettingsTab);
+		this.configureAccess();
+		try {
+			await this.accessAuth.initialize();
+		} catch (error) {
+			this.showAccessError(error);
+		}
 
 		this.statusBarEl = this.addStatusBarItem();
 		this.updateStatusBar("disconnected");
@@ -626,21 +647,6 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 
 		// Parse exclude patterns and file size limit from settings
 		this.applyRuntimeSettings("onload-pre-sync");
-
-		// Warn about insecure connections to non-localhost hosts
-		if (this.settings.host) {
-			try {
-				const url = new URL(this.settings.host);
-				const h = url.hostname;
-				if (url.protocol === "http:" && h !== "localhost" && h !== "127.0.0.1" && h !== "[::1]") {
-						this.log("WARNING: connecting over unencrypted HTTP to a remote host — token sent in plaintext");
-						new Notice(
-							"Connecting over unencrypted HTTP. Your token will be sent in plaintext. Use HTTPS for production.",
-							8000,
-						);
-					}
-			} catch { /* invalid URL, will fail at connect */ }
-		}
 
 		void this.initSync().then(() => {
 			if (!this.teardownLifecycle.isClosing) this.mountQaDebugApi();
@@ -709,6 +715,10 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			// replacement runtime can attach a new BlobSyncManager.
 			await this.attachmentOrchestrator?.destroy();
 			if (abortIfStale("attachment teardown")) return;
+			this.activeBlobQueueProfile = this.blobQueueProfile(this.settings);
+			this.attachmentOrchestrator?.hydrateSavedQueue(
+				this.persistedState._blobQueuesByProfile?.[this.activeBlobQueueProfile] ?? null,
+			);
 			this.trace("trace", "startup-init-sync-start", {
 				hostConfigured: !!this.settings.host,
 				tokenConfigured: !!this.settings.token,
@@ -743,6 +753,10 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				onServerReceiptStatusChanged: () => this.queueReceiptStatusRefresh(),
 				accessRequest: (path, init) => accessFetch(host, path, token, init),
 				accessSlots: this.accessRequestSlots,
+				hasAccessSession: () => {
+					const state = this.getAccessState();
+					return state === "signed_in" || state === "refreshing";
+				},
 				localQaLegacyTransport,
 				showPresence: () => this.settings.showRemoteCursors,
 				getSocketTicket: localQaLegacyTransport ? (() => {
@@ -1178,6 +1192,8 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	}
 
 	private registerVaultEvents(): void {
+		if (this.vaultEventsRegistered) return;
+		this.vaultEventsRegistered = true;
 		// Layout change: clean up observers for closed files
 		this.registerEvent(
 			this.app.workspace.on("layout-change", () => {
@@ -2090,6 +2106,8 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		// Obsidian invokes unload synchronously. Set this gate before any cleanup
 		// so a late init continuation cannot attach a replacement runtime.
 		this.teardownLifecycle.requestPermanentShutdown();
+		this.accessSettingsGeneration++;
+		this.accessAuth?.dispose();
 		this.log("Unloading plugin");
 		this.lab?.dispose();   // dispose stops the flight trace and QA API
 		void this.traceRuntime?.shutdown();
@@ -2120,6 +2138,15 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 
 	async loadSettings() {
 		const { settings, persistedState, migrated } = await this.settingsStore.load();
+		const migrateSharedToken = typeof settings.token === "string" && !!settings.token;
+		if (migrateSharedToken) {
+			obsidianSecretStore(this.app.secretStorage).set(YAOS_TOKEN_SECRET_ID, settings.token);
+			settings.tokenSecretId = YAOS_TOKEN_SECRET_ID;
+		} else {
+			settings.token = settings.tokenSecretId === YAOS_TOKEN_SECRET_ID
+				? obsidianSecretStore(this.app.secretStorage).get(YAOS_TOKEN_SECRET_ID) ?? ""
+				: "";
+		}
 		const data = persistedState;
 		this.persistedState = persistedState;
 		this.settings = settings;
@@ -2135,9 +2162,12 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		if (data && typeof data._blobHashCache === "object" && data._blobHashCache !== null) {
 			this.blobHashCache = data._blobHashCache;
 		}
-		// Load persisted blob queue
-		if (data && typeof data._blobQueue === "object" && data._blobQueue !== null) {
-			this.savedBlobQueue = data._blobQueue;
+		// Preserve the old queue and associate it with the connection that saved it.
+		const migrateBlobQueue = typeof data._blobQueue === "object" && data._blobQueue !== null;
+		if (migrateBlobQueue && data._blobQueue) {
+			const scope = this.blobQueueProfile(settings);
+			data._blobQueuesByProfile = { [scope]: data._blobQueue, ...data._blobQueuesByProfile };
+			delete data._blobQueue;
 		}
 		if (Array.isArray(data?._preservedUnresolved)) {
 			this.preservedUnresolvedEntries = data._preservedUnresolved.filter(
@@ -2157,7 +2187,7 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		this.capabilityUpdateService?.hydratePersistedCaches(cachedCapabilities, cachedUpdateManifest);
 		this.frontmatterQuarantineEntries = readPersistedFrontmatterQuarantine(data?._frontmatterQuarantine);
 		this.refreshPersistedState();
-		if (migrated) {
+		if (migrated || migrateSharedToken || migrateBlobQueue) {
 			await this.persistPluginState();
 		}
 	}
@@ -2173,8 +2203,123 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		mutator: (settings: VaultSyncSettings) => void,
 		reason = "settings-update",
 	): Promise<void> {
-		mutator(this.settings);
+		const previous = this.settings;
+		const next = { ...previous };
+		mutator(next);
+		const hostChanged = next.host.replace(/\/$/, "") !== previous.host.replace(/\/$/, "");
+		const roomChanged = next.vaultId !== previous.vaultId;
+		if (hostChanged && previous.host) {
+			// A different sync origin requires an independently approved issuer and token.
+			if (next.accessIssuer === previous.accessIssuer) next.accessIssuer = "";
+			if (next.accessClientId === previous.accessClientId) next.accessClientId = "";
+			if (reason === "settings:host" && next.token === previous.token) next.token = "";
+		}
+		const tokenChanged = next.token !== previous.token;
+		if (tokenChanged) {
+			const secrets = obsidianSecretStore(this.app.secretStorage);
+			try {
+				if (next.token) secrets.set(YAOS_TOKEN_SECRET_ID, next.token);
+				else secrets.remove(YAOS_TOKEN_SECRET_ID);
+			} catch {
+				throw new AccessError("storage");
+			}
+			next.tokenSecretId = next.token ? YAOS_TOKEN_SECRET_ID : undefined;
+		}
+		this.settings = next;
+		const accessChanged = hostChanged || roomChanged || tokenChanged ||
+			next.accessIssuer !== previous.accessIssuer || next.accessClientId !== previous.accessClientId;
+		if (accessChanged) {
+			this.accessSettingsGeneration++;
+			if (tokenChanged) this.accessAuth?.invalidateRequests();
+			this.configureAccess();
+			this.onAccessGrantLost();
+			if ((hostChanged || roomChanged) && this.vaultSync) await this.teardownSync();
+			await this.accessAuth?.initialize().catch((error: unknown) => this.showAccessError(error));
+			this.accessSettingsTab?.update();
+		}
 		await this.saveSettings(reason);
+	}
+
+	private configureAccess(): void {
+		const { host, vaultId, accessIssuer, accessClientId, token } = this.settings;
+		this.accessAuth?.configure(token.trim() ? {
+			resource: host.trim(),
+			issuer: accessIssuer.trim(),
+			vaultId: vaultId.trim(),
+			clientId: accessClientId,
+		} : null);
+	}
+
+	getAccessState(): AccessState {
+		return this.accessAuth?.state ?? "not_configured";
+	}
+
+	private showAccessError(error: unknown): void {
+		if (error instanceof AccessError && error.code === "stale_session") return;
+		new Notice(error instanceof AccessError ? error.message : "Cloudflare Access sign-in could not be completed.", 8000);
+	}
+
+	async beginAccessSignIn(): Promise<void> {
+		try {
+			const signIn = this.accessAuth?.beginSignIn();
+			this.accessSettingsTab?.update();
+			await signIn;
+		} catch (error) {
+			this.showAccessError(error);
+		}
+	}
+
+	cancelAccessSignIn(): void {
+		this.accessAuth?.cancelSignIn();
+	}
+
+	private onAccessGrantLost(): void {
+		this.vaultSync?.provider.disconnect();
+		this.getBlobSync()?.pauseForAccess();
+		this.capabilityUpdateService?.invalidateAccessSession();
+		this.refreshStatusBar();
+		this.accessSettingsTab?.update();
+	}
+
+	async signOutOfAccess(): Promise<void> {
+		this.accessSettingsGeneration++;
+		const logout = this.accessAuth?.signOut();
+		this.onAccessGrantLost();
+		try {
+			const revocation = await logout;
+			if (revocation === "unconfirmed") {
+				new Notice("Signed out on this device. Cloudflare grant revocation could not be confirmed.");
+			} else if (revocation === "unsupported") {
+				new Notice("Signed out on this device. Cloudflare has no advertised revocation endpoint.");
+			} else {
+				new Notice("Signed out of Cloudflare Access on this device.");
+			}
+		} catch (error) {
+			this.showAccessError(error);
+		}
+	}
+
+	private async handleAccessCallback(params: Record<string, string>): Promise<void> {
+		const auth = this.accessAuth;
+		if (!auth) return;
+		const generation = this.accessSettingsGeneration;
+		try {
+			if (await auth.completeSignIn(params) === "cancelled") {
+				new Notice("Cloudflare Access sign-in cancelled.");
+				return;
+			}
+			const current = () => generation === this.accessSettingsGeneration &&
+				(auth.state === "signed_in" || auth.state === "refreshing");
+			if (!current()) return;
+			new Notice("Signed in to Cloudflare Access.");
+			await this.teardownSync();
+			if (current()) await this.initSync(true);
+			if (current()) void this.refreshServerCapabilities("access-sign-in");
+		} catch (error) {
+			this.showAccessError(error);
+		} finally {
+			this.accessSettingsTab?.update();
+		}
 	}
 
 	private applyRuntimeSettings(reason: string): void {
@@ -2211,7 +2356,8 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	}
 
 	buildSetupDeepLink(targetVaultId = this.settings.vaultId): string | null {
-		const host = this.settings.host?.trim().replace(/\/$/, "");
+		let host: string;
+		try { host = httpsOrigin(this.settings.host.trim()); } catch { return null; }
 		const token = this.settings.token?.trim();
 		const vaultId = targetVaultId?.trim();
 		if (!host || !token || !vaultId) return null;
@@ -2221,11 +2367,12 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			token,
 			vaultId,
 		});
-		return `obsidian://yaos?${params.toString()}`;
+		return `obsidian://${SETUP_ACTION}?${params.toString()}`;
 	}
 
 	buildMobileSetupUrl(targetVaultId = this.settings.vaultId): string | null {
-		const host = this.settings.host?.trim().replace(/\/$/, "");
+		let host: string;
+		try { host = httpsOrigin(this.settings.host.trim()); } catch { return null; }
 		const token = this.settings.token?.trim();
 		const vaultId = targetVaultId?.trim();
 		if (!host || !token || !vaultId) return null;
@@ -2243,14 +2390,16 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		const vaultId = this.settings.vaultId?.trim();
 		if (!host || !token || !vaultId) return null;
 		return [
-			"YAOS Recovery Kit",
+			"YAOS Access Recovery Kit",
 			`Created: ${new Date().toISOString()}`,
 			"",
 			`Host: ${host}`,
+			`Access issuer: ${this.settings.accessIssuer}`,
+			...(this.settings.accessClientId ? [`OAuth public client ID: ${this.settings.accessClientId}`] : []),
 			`Token: ${token}`,
 			`Vault ID: ${vaultId}`,
 			"",
-			"Keep this in a password manager. You need host + token + vault ID to recover this sync room on a new device.",
+			"Keep this in a password manager. Sign in to Cloudflare Access from each device.",
 		].join("\n");
 	}
 
@@ -2343,8 +2492,9 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	private async persistBlobQueueSnapshot(snapshot: BlobQueueSnapshot): Promise<void> {
 		// Only write if there's actually something to persist
 		if (snapshot.uploads.length === 0 && snapshot.downloads.length === 0) return;
+		const scope = this.activeBlobQueueProfile;
 		await this.persistPluginState((state) => {
-			state._blobQueue = snapshot;
+			state._blobQueuesByProfile = { ...state._blobQueuesByProfile, [scope]: snapshot };
 		});
 	}
 
@@ -2353,15 +2503,20 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 	 * Only writes if there was previously a saved queue.
 	 */
 	private async clearSavedBlobQueue(): Promise<void> {
-		if (!this.persistedState._blobQueue) return;
+		const scope = this.activeBlobQueueProfile;
+		if (!this.persistedState._blobQueuesByProfile?.[scope]) return;
 		await this.persistPluginState((state) => {
-			delete state._blobQueue;
+			delete state._blobQueuesByProfile?.[scope];
 		});
+	}
+
+	private blobQueueProfile(settings: VaultSyncSettings): string {
+		return JSON.stringify([settings.host.trim().replace(/\/$/, ""), settings.vaultId.trim()]);
 	}
 
 	private refreshPersistedState(): void {
 		const nextState: PersistedPluginState = {
-			...this.settingsStore.withSettings(this.persistedState, this.settings),
+			...this.settingsStore.withSettings(this.persistedState, { ...this.settings, token: "" }),
 			_diskIndex: this.diskIndex,
 			_blobHashCache: this.blobHashCache,
 			...(this.lastDiskIndexPersistedAt > 0 && { _lastDiskIndexPersistedAt: this.lastDiskIndexPersistedAt }),

@@ -17,7 +17,6 @@ import {
 	type App,
 	TFile,
 	normalizePath,
-	requestUrl,
 	arrayBufferToHex,
 	Notice,
 } from "obsidian";
@@ -25,7 +24,7 @@ import type { VaultSync } from "./vaultSync";
 import { isBlobSyncable, type BlobRef } from "../types";
 import { ORIGIN_SEED } from "./origins";
 import {
-	appendTraceParams,
+	appendTracePath,
 	type TraceHttpContext,
 	type TraceRecord,
 } from "../observability/traceContext";
@@ -36,6 +35,8 @@ import {
 	removeCachedHash,
 } from "./blobHashCache";
 import { PreservedUnresolvedRegistry, type PreservedUnresolvedEntry, type PreservedUnresolvedReason } from "./preservedUnresolved";
+import { scopedHttp } from "../utils/http";
+import { AccessError } from "../auth/accessError";
 
 // -------------------------------------------------------------------
 // Config
@@ -60,34 +61,6 @@ const MIN_TRANSFER_TIMEOUT_MS = 30_000;
 const MAX_TRANSFER_TIMEOUT_MS = 10 * 60_000;
 const TRANSFER_SETUP_BUDGET_MS = 15_000;
 const MIN_TRANSFER_BYTES_PER_SEC = 64 * 1024;
-
-class BlobHttpTimeoutError extends Error {
-	constructor(
-		public readonly operation: string,
-		public readonly timeoutMs: number,
-	) {
-		super(`Timeout (${timeoutMs}ms) during ${operation}`);
-		this.name = "BlobHttpTimeoutError";
-	}
-}
-
-async function withTimeout<T>(
-	promise: Promise<T>,
-	ms: number,
-	operation: string,
-): Promise<T> {
-	let timeoutId: number | null = null;
-	const timeoutPromise = new Promise<never>((_, reject) => {
-		timeoutId = window.setTimeout(() => {
-			reject(new BlobHttpTimeoutError(operation, ms));
-		}, ms);
-	});
-	try {
-		return await Promise.race([promise, timeoutPromise]);
-	} finally {
-		if (timeoutId) window.clearTimeout(timeoutId);
-	}
-}
 
 function transferTimeoutMs(sizeBytes?: number): number {
 	if (!sizeBytes || sizeBytes <= 0) return MIN_TRANSFER_TIMEOUT_MS;
@@ -122,17 +95,11 @@ class BlobHttpClient {
 	/**
 	 * Build the HTTP URL for a blob endpoint on the Worker.
 	 */
-	private url(endpoint: string): string {
-		return appendTraceParams(
-			`${this.host}/vault/${encodeURIComponent(this.vaultId)}/blobs${endpoint}`,
+	private path(endpoint: string): string {
+		return appendTracePath(
+			`/vault/${encodeURIComponent(this.vaultId)}/blobs${endpoint}`,
 			this.trace,
 		);
-	}
-
-	private authHeaders(): Record<string, string> {
-		return {
-			Authorization: `Bearer ${this.token}`,
-		};
 	}
 
 	async upload(
@@ -141,54 +108,31 @@ class BlobHttpClient {
 		data: ArrayBuffer,
 		timeoutMs: number,
 	): Promise<void> {
-		const res = await withTimeout(
-			requestUrl({
-				url: this.url(`/${hash}`),
-				method: "PUT",
-				headers: this.authHeaders(),
-				body: data,
-				contentType,
-			}),
-			timeoutMs,
-			`blob upload ${hash.slice(0, 12)}…`,
-		);
-		if (res.status !== 204) {
-			throw new Error(`blob upload failed: ${res.status} ${res.text}`);
-		}
+		await scopedHttp(this.host, this.path(`/${hash}`), this.token.trim(), {
+			method: "PUT",
+			headers: { "Content-Type": contentType },
+			body: data,
+		}, (response) => {
+			if (response.status !== 204) throw new Error(`Blob upload failed (${response.status})`);
+		}, timeoutMs);
 	}
 
 	async download(hash: string, timeoutMs: number): Promise<ArrayBuffer> {
-		const res = await withTimeout(
-			requestUrl({
-				url: this.url(`/${hash}`),
-				method: "GET",
-				headers: this.authHeaders(),
-			}),
-			timeoutMs,
-			`blob download ${hash.slice(0, 12)}…`,
-		);
-		if (res.status !== 200) {
-			throw new Error(`blob download failed: ${res.status} ${res.text}`);
-		}
-		return res.arrayBuffer;
+		return await scopedHttp(this.host, this.path(`/${hash}`), this.token.trim(), {}, async (response) => {
+			if (response.status !== 200) throw new Error(`Blob download failed (${response.status})`);
+			return await response.arrayBuffer();
+		}, timeoutMs);
 	}
 
 	async exists(hashes: string[]): Promise<string[]> {
-		const res = await withTimeout(
-			requestUrl({
-				url: this.url("/exists"),
-				method: "POST",
-				contentType: "application/json",
-				headers: this.authHeaders(),
-				body: JSON.stringify({ hashes }),
-			}),
-			EXISTS_TIMEOUT_MS,
-			`blob exists (${hashes.length})`,
-		);
-		if (res.status !== 200) {
-			throw new Error(`exists failed: ${res.status} ${res.text}`);
-		}
-		return (res.json as ExistsResult).present;
+		return await scopedHttp(this.host, this.path("/exists"), this.token.trim(), {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ hashes }),
+		}, async (response) => {
+			if (response.status !== 200) throw new Error(`Blob existence check failed (${response.status})`);
+			return ((await response.json()) as ExistsResult).present;
+		}, EXISTS_TIMEOUT_MS);
 	}
 }
 
@@ -350,6 +294,7 @@ export class BlobSyncManager {
 	private downloadDraining = false;
 	/** Blocks startup-time download execution until the local vault model is ready. */
 	private downloadGateOpen = false;
+	private accessPaused = false;
 
 	/** Path suppression to prevent upload-on-own-download loops. */
 	private suppressedPaths = new Map<string, number>();
@@ -795,7 +740,7 @@ export class BlobSyncManager {
 	// -------------------------------------------------------------------
 
 	private kickUploadDrain(): void {
-		if (this.uploadDraining) return;
+		if (this.uploadDraining || this.accessPaused) return;
 		void this.drainUploads();
 	}
 
@@ -804,7 +749,7 @@ export class BlobSyncManager {
 		try {
 			const inFlight = new Set<Promise<void>>();
 			while (true) {
-				while (inFlight.size < this.maxConcurrency) {
+				while (!this.accessPaused && inFlight.size < this.maxConcurrency) {
 					const item = this.nextPendingUpload();
 					if (!item) break;
 					item.status = "processing";
@@ -976,6 +921,10 @@ export class BlobSyncManager {
 				);
 			}
 		} catch (err) {
+			if (this.shouldHoldForAccess(err)) {
+				item.status = "pending";
+				return;
+			}
 			const reason = err instanceof Error ? err.message : String(err);
 			if (item.retries < MAX_RETRIES) {
 				const delay = RETRY_BASE_MS * Math.pow(4, item.retries);
@@ -1081,7 +1030,7 @@ export class BlobSyncManager {
 	}
 
 	private kickDownloadDrain(): void {
-		if (!this.downloadGateOpen) return;
+		if (!this.downloadGateOpen || this.accessPaused) return;
 		if (this.downloadDraining) return;
 		void this.drainDownloads();
 	}
@@ -1091,7 +1040,7 @@ export class BlobSyncManager {
 		try {
 			const inFlight = new Set<Promise<void>>();
 			while (true) {
-				while (inFlight.size < this.maxConcurrency) {
+				while (!this.accessPaused && inFlight.size < this.maxConcurrency) {
 					const item = this.nextPendingDownload();
 					if (!item) break;
 					item.status = "processing";
@@ -1371,6 +1320,10 @@ export class BlobSyncManager {
 				this.downloadQueue.delete(item.path);
 			}
 		} catch (err) {
+			if (this.shouldHoldForAccess(err)) {
+				item.status = "pending";
+				return;
+			}
 			const reason = err instanceof Error ? err.message : String(err);
 			if (item.retries < MAX_RETRIES) {
 				const delay = RETRY_BASE_MS * Math.pow(4, item.retries);
@@ -1426,6 +1379,17 @@ export class BlobSyncManager {
 		} catch {
 			return null;
 		}
+	}
+
+	pauseForAccess(): void {
+		this.accessPaused = true;
+	}
+
+	private shouldHoldForAccess(error: unknown): boolean {
+		if (error instanceof AccessError && (error.code === "sign_in_required" || error.code === "stale_session")) {
+			this.pauseForAccess();
+		}
+		return this.accessPaused;
 	}
 
 	/**

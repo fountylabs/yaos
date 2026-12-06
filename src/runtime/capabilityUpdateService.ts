@@ -10,7 +10,7 @@ import {
 } from "../update/updateManifest";
 import type { VaultSyncSettings } from "../settings";
 import { attachmentSizeCapKB } from "../settings/settingsStore";
-import { obsidianRequest } from "../utils/http";
+import { scopedHttp } from "../utils/http";
 import { formatUnknown } from "../utils/format";
 import { compareSemver } from "../utils/semver";
 
@@ -73,7 +73,11 @@ export function isServerCapabilities(value: unknown): value is ServerCapabilitie
 	if (typeof value !== "object" || value === null) return false;
 	const candidate = value as Partial<ServerCapabilities>;
 	return typeof candidate.claimed === "boolean" &&
-		(candidate.authMode === "env" || candidate.authMode === "claim" || candidate.authMode === "unclaimed") &&
+		(candidate.authMode === "env" || candidate.authMode === "claim" || candidate.authMode === "unclaimed" ||
+			(candidate.authMode === "access-plus-yaos" && !!candidate.httpSync &&
+				Number.isSafeInteger(candidate.httpSync.protocolVersion) && candidate.httpSync.protocolVersion > 0 &&
+				Number.isSafeInteger(candidate.httpSync.maxUpdateBytes) && candidate.httpSync.maxUpdateBytes > 0 &&
+				Number.isSafeInteger(candidate.httpSync.maxWaitMs) && candidate.httpSync.maxWaitMs >= 0)) &&
 		typeof candidate.attachments === "boolean" &&
 		typeof candidate.snapshots === "boolean" &&
 		(candidate.maxBlobUploadBytes === undefined ||
@@ -144,6 +148,7 @@ interface CapabilityUpdateServiceDeps {
 export class CapabilityUpdateService {
 	private serverCapabilities: ServerCapabilities | null = null;
 	private capabilityRefreshPromise: Promise<void> | null = null;
+	private accessGeneration = 0;
 	private lastCapabilityRefreshAt = 0;
 	private updateManifest: UpdateManifest | null = null;
 	private updateManifestFetchedAt = 0;
@@ -156,6 +161,15 @@ export class CapabilityUpdateService {
 	private legacyServerNoticeShown = false;
 
 	constructor(private readonly deps: CapabilityUpdateServiceDeps) {}
+
+	invalidateAccessSession(): void {
+		this.accessGeneration++;
+		this.serverCapabilities = null;
+		this.capabilityRefreshPromise = null;
+		this.lastCapabilityRefreshAt = 0;
+		this.lastPushedUpdateMetadataFingerprint = null;
+		this.legacyServerDetected = false;
+	}
 
 	get capabilities(): ServerCapabilities | null {
 		return this.serverCapabilities;
@@ -247,11 +261,12 @@ export class CapabilityUpdateService {
 			return await this.capabilityRefreshPromise;
 		}
 
-		this.capabilityRefreshPromise = this.refreshServerCapabilitiesInner(reason)
+		const refresh = this.refreshServerCapabilitiesInner(reason)
 			.finally(() => {
-				this.capabilityRefreshPromise = null;
+				if (this.capabilityRefreshPromise === refresh) this.capabilityRefreshPromise = null;
 			});
-		return await this.capabilityRefreshPromise;
+		this.capabilityRefreshPromise = refresh;
+		return await refresh;
 	}
 
 	async refreshUpdateManifest(reason = "manual", force = false): Promise<void> {
@@ -355,6 +370,7 @@ export class CapabilityUpdateService {
 	}
 
 	async syncUpdateMetadataToServer(reason: string): Promise<void> {
+		const generation = this.accessGeneration;
 		const settings = this.deps.getSettings();
 		const host = settings.host.trim().replace(/\/$/, "");
 		const token = settings.token.trim();
@@ -370,21 +386,17 @@ export class CapabilityUpdateService {
 		}
 
 		try {
-			const res = await obsidianRequest({
-				url: `${host}/api/update-metadata`,
+			const body = await scopedHttp(host, "/api/update-metadata", token, {
 				method: "POST",
 				headers: {
-					Authorization: `Bearer ${token}`,
 					"Content-Type": "application/json",
 				},
 				body: JSON.stringify(payload),
+			}, async (response) => {
+				if (!response.ok) throw new Error(`Update metadata request failed (${response.status})`);
+				return await response.json() as { capabilities?: unknown };
 			});
-			if (res.status !== 200) {
-				this.deps.log(`Update metadata push (${reason}) failed (${res.status})`);
-				return;
-			}
-
-			const body = res.json as { capabilities?: unknown };
+			if (generation !== this.accessGeneration) return;
 			const nextCapabilities = isServerCapabilities(body?.capabilities) ? body.capabilities : null;
 			this.lastPushedUpdateMetadataFingerprint = fingerprint;
 			if (!nextCapabilities) {
@@ -431,6 +443,7 @@ export class CapabilityUpdateService {
 	}
 
 	private async refreshServerCapabilitiesInner(reason: string): Promise<void> {
+		const generation = this.accessGeneration;
 		const settings = this.deps.getSettings();
 		const startedAt = Date.now();
 		this.lastCapabilityRefreshAt = startedAt;
@@ -453,7 +466,10 @@ export class CapabilityUpdateService {
 		}
 
 		try {
-			this.serverCapabilities = await fetchServerCapabilities(settings.host, settings.token);
+			const capabilities = await fetchServerCapabilities(settings.host, settings.token);
+			if (generation !== this.accessGeneration) return;
+			if (!isServerCapabilities(capabilities)) throw new Error("Invalid server capabilities");
+			this.serverCapabilities = capabilities;
 			const serverVersion = (this.serverCapabilities as { serverVersion?: unknown } | null)?.serverVersion;
 			if (typeof serverVersion === "string" && serverVersion.trim()) {
 				this.legacyServerDetected = false;
@@ -462,6 +478,7 @@ export class CapabilityUpdateService {
 				this.maybeShowLegacyServerNotice();
 			}
 		} catch (err) {
+			if (generation !== this.accessGeneration) return;
 			const errorText = formatUnknown(err);
 			this.deps.log(`Server capability probe failed: ${errorText}`);
 			if (errorText.includes("capabilities request failed (404)")) {
