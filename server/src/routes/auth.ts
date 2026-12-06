@@ -11,7 +11,8 @@ import { json } from "./http";
 import type { AuthState, AuthStateCached, Env, UpdateProvider } from "./types";
 import { MAX_BLOB_UPLOAD_BYTES } from "../contracts";
 import { ACCESS_AUTH_MODE } from "./access";
-import { ACCESS_SYNC_VERSION, MAX_UPDATE_BYTES, MAX_WAIT_MS } from "../shared/accessExchange";
+import { ACCESS_SYNC_VERSION, MAX_WAIT_MS } from "../shared/accessExchange";
+import { MAX_ROOM_STATE_BYTES } from "../shared/documentLimits";
 import { BodyLimitError, readBoundedJson } from "../shared/boundedBody";
 
 export function getHttpAuthToken(req: Request): string | null {
@@ -262,7 +263,7 @@ export function getCapabilities(
 		authMode: accessMode ? ACCESS_AUTH_MODE : auth.mode,
 		...(accessMode && {
 			applicationAuthMode: auth.mode,
-			httpSync: { protocolVersion: ACCESS_SYNC_VERSION, maxUpdateBytes: MAX_UPDATE_BYTES, maxWaitMs: MAX_WAIT_MS },
+			httpSync: { protocolVersion: ACCESS_SYNC_VERSION, maxUpdateBytes: MAX_ROOM_STATE_BYTES, maxWaitMs: MAX_WAIT_MS },
 		}),
 		attachments: bucketEnabled,
 		snapshots: bucketEnabled,
@@ -285,7 +286,7 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 		return json({ error: "already_claimed" }, 403);
 	}
 
-	let body: { token?: string; vaultId?: string } = {};
+	let body: { token?: string; vaultId?: string; confirmClaim?: boolean } = {};
 	try {
 		body = await readBoundedJson(req, 4096) as typeof body;
 	} catch (error) {
@@ -296,6 +297,7 @@ export async function handleClaimRoute(req: Request, env: Env, authState: AuthSt
 	if (!body || typeof body.token !== "string" || body.token.trim().length < 32) {
 		return json({ error: accessMode ? "invalid_request" : "invalid token" }, 400);
 	}
+	if (accessMode && body.confirmClaim !== true) return json({ error: "claim_confirmation_required" }, 400);
 	if (body.vaultId !== undefined && (typeof body.vaultId !== "string" || (!allowedRooms && body.vaultId.trim().length < 8))) {
 		return json({ error: accessMode ? "invalid_request" : "invalid vaultId" }, 400);
 	}

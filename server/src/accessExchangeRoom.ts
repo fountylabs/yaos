@@ -7,7 +7,8 @@ import {
 	ACCESS_SYNC_MEDIA_TYPE,
 	ACCESS_SYNC_VERSION,
 	ExchangeFrameError,
-	MAX_EXCHANGE_BYTES,
+	MAX_UPDATE_BYTES,
+	MAX_VECTOR_BYTES,
 	decodeExchangeRequest,
 	encodeExchangeResponse,
 	payloadSha256,
@@ -16,14 +17,17 @@ import {
 } from "./shared/accessExchange";
 import { SERVER_SCHEMA_VERSION } from "./version";
 import { BodyLimitError, readBoundedBody } from "./shared/boundedBody";
-import { withinRoomBudget } from "./shared/documentLimits";
-import { INTERNAL_EXCHANGE_LENGTH } from "./routes/exchange";
+import { decodeBoundedUpdate, DocumentLimitError, MAX_ROOM_CLIENTS, withinRoomBudget } from "./shared/documentLimits";
+import { INTERNAL_EXCHANGE_LENGTH, MAX_REQUEST_FRAME_BYTES } from "./routes/exchange";
 
-const MAX_DEVICE_SLOTS = 128;
+const MAX_DEVICE_SLOTS = 32;
+const MAX_READS_PER_SUBJECT = 4;
+const MAX_WRITES_PER_SUBJECT = 1;
 const MAX_RECENT_BATCHES = 256;
 const MAX_SMALL_FRAME_BYTES = 256 * 1024;
 
 interface ExchangeSlot {
+	subject: string;
 	controller: AbortController;
 	longPoll: boolean;
 }
@@ -35,6 +39,7 @@ function frameError(error: ExchangeFrameError): Response {
 function validateStateVector(vector: Uint8Array): void {
 	const decoder = decoding.createDecoder(vector);
 	const count = decoding.readVarUint(decoder);
+	if (count > MAX_ROOM_CLIENTS) throw new ExchangeFrameError("payload_too_large");
 	const clients = new Set<number>();
 	for (let index = 0; index < count; index++) {
 		const client = decoding.readVarUint(decoder);
@@ -77,7 +82,9 @@ export class AccessExchangeRoom {
 	private readonly writes = new Map<string, ExchangeSlot>();
 	private readonly recentBatches = new Map<string, string>();
 	private readonly smallFrames = { active: 0, limit: 8, bytes: MAX_SMALL_FRAME_BYTES };
-	private readonly largeFrames = { active: 0, limit: 2, bytes: MAX_EXCHANGE_BYTES };
+	private readonly largeFrames = { active: 0, limit: 1, bytes: MAX_REQUEST_FRAME_BYTES };
+	private readonly subjectFrames = new Map<string, number>();
+	private pendingResponseBytes = 0;
 
 	constructor(
 		private readonly document: Y.Doc,
@@ -95,42 +102,74 @@ export class AccessExchangeRoom {
 		const length = request.headers.get(INTERNAL_EXCHANGE_LENGTH);
 		const frames = length !== null && Number(length) <= MAX_SMALL_FRAME_BYTES
 			? this.smallFrames : this.largeFrames;
-		if (frames.active >= frames.limit) {
+		const subjectFrames = this.subjectFrames.get(subject) ?? 0;
+		if (frames.active >= frames.limit || subjectFrames >= MAX_READS_PER_SUBJECT) {
 			void request.body?.cancel().catch(() => {});
 			return json({ error: "storage_unavailable" }, 503);
 		}
 		frames.active++;
-		let input: ExchangeRequest;
-		try {
-			input = decodeExchangeRequest(new Uint8Array(await readBoundedBody(request, frames.bytes)));
-			validateStateVector(input.clientStateVector);
-		} catch (error) {
-			if (error instanceof BodyLimitError) return frameError(new ExchangeFrameError("payload_too_large"));
-			return frameError(error instanceof ExchangeFrameError ? error : new ExchangeFrameError("invalid_request"));
-		} finally {
+		this.subjectFrames.set(subject, subjectFrames + 1);
+		let reserved = true;
+		const release = () => {
+			if (!reserved) return;
+			reserved = false;
 			frames.active--;
+			const active = this.subjectFrames.get(subject);
+			if (active === 1) this.subjectFrames.delete(subject);
+			else if (active !== undefined) this.subjectFrames.set(subject, active - 1);
+		};
+		try {
+			let input: ExchangeRequest;
+			const deadline = AbortSignal.timeout(Math.max(1, Math.min(30_000, expiresAt - Date.now())));
+			try {
+				const signal = AbortSignal.any([request.signal, deadline]);
+				const frame = new Uint8Array(await readBoundedBody(request, frames.bytes, signal));
+				input = decodeExchangeRequest(frame);
+				if (!input.upload && frame.byteLength > MAX_SMALL_FRAME_BYTES) {
+					throw new ExchangeFrameError("payload_too_large");
+				}
+				validateStateVector(input.clientStateVector);
+			} catch (error) {
+				if (error instanceof BodyLimitError) return frameError(new ExchangeFrameError("payload_too_large"));
+				return frameError(error instanceof ExchangeFrameError ? error : new ExchangeFrameError("invalid_request"));
+			}
+			if (input.documentSchemaVersion !== SERVER_SCHEMA_VERSION) return json({ error: "update_required" }, 409);
+			return await this.runExchange(input, request.signal, subject, expiresAt, release);
+		} finally {
+			release();
 		}
-		if (input.documentSchemaVersion !== SERVER_SCHEMA_VERSION) return json({ error: "update_required" }, 409);
+	}
+
+	private async runExchange(
+		input: ExchangeRequest, requestSignal: AbortSignal, subject: string, expiresAt: number, releaseFrame: () => void,
+	): Promise<Response> {
 		const device = JSON.stringify([subject, input.clientInstanceId]);
 		const slots = input.upload ? this.writes : this.reads;
 		const previous = slots.get(device);
 		if (previous) {
-			// An HTTP disconnect may leave the previous long poll waiting inside the binding.
-			// A zero-wait bootstrap can replace that poll after the client resumes.
+			// A zero-wait bootstrap can replace a stale poll for this device.
 			if (!previous.longPoll || input.cursor !== null || input.waitMs !== 0) {
 				return json({ error: "invalid_request" }, 409);
 			}
 			previous.controller.abort();
-		} else if (slots.size >= MAX_DEVICE_SLOTS) {
-			return json({ error: "storage_unavailable" }, 503);
+		} else {
+			const subjectLimit = input.upload ? MAX_WRITES_PER_SUBJECT : MAX_READS_PER_SUBJECT;
+			let active = 0;
+			for (const slot of slots.values()) if (slot.subject === subject) active++;
+			if (active >= subjectLimit || slots.size >= MAX_DEVICE_SLOTS) {
+				return json({ error: "storage_unavailable" }, 503);
+			}
 		}
 		const slot = {
+			subject,
 			controller: new AbortController(),
 			longPoll: !input.upload && input.cursor !== null && input.waitMs > 0,
 		};
 		slots.set(device, slot);
 		try {
-			const signal = AbortSignal.any([request.signal, slot.controller.signal]);
+			// Only upload frames need to remain reserved while they are applied.
+			if (!input.upload) releaseFrame();
+			const signal = AbortSignal.any([requestSignal, slot.controller.signal]);
 			return await this.exchange(input, device, expiresAt, signal);
 		} catch (error) {
 			if (error instanceof ExchangeFrameError) return frameError(error);
@@ -162,6 +201,7 @@ export class AccessExchangeRoom {
 		}
 		if (this.presence.revision !== presenceBeforeReport) this.wake();
 
+		let uploadDelta: { serverStateVector: Uint8Array; update: Uint8Array } | undefined;
 		if (upload) {
 			const batchKey = JSON.stringify([device, upload.batchId]);
 			const batchValue = JSON.stringify([upload.payloadSha256, upload.localRevisionThrough]);
@@ -171,7 +211,7 @@ export class AccessExchangeRoom {
 			if (store.pendingStructs || store.pendingDs) return json({ error: "storage_unavailable" }, 503);
 			const candidate = new Y.Doc();
 			try {
-				if (!hasDependencies(this.document, Y.decodeUpdate(upload.update))) {
+				if (!hasDependencies(this.document, decodeBoundedUpdate(upload.update))) {
 					return json({ error: "unresolved_dependencies" }, 409);
 				}
 				Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.document));
@@ -182,8 +222,15 @@ export class AccessExchangeRoom {
 				if (!withinRoomBudget(candidate)) {
 					return json({ error: "payload_too_large" }, 413);
 				}
+				const serverStateVector = Y.encodeStateVector(candidate);
+				const update = Y.encodeStateAsUpdate(candidate, input.clientStateVector);
+				if (serverStateVector.byteLength > MAX_VECTOR_BYTES || update.byteLength > MAX_UPDATE_BYTES) {
+					throw new DocumentLimitError("Exchange delta exceeds the protocol limit");
+				}
+				uploadDelta = { serverStateVector, update };
 				Y.applyUpdate(this.document, upload.update, this);
-			} catch {
+			} catch (error) {
+				if (error instanceof DocumentLimitError) return frameError(new ExchangeFrameError("payload_too_large"));
 				return json({ error: "invalid_request" }, 400);
 			} finally {
 				candidate.destroy();
@@ -231,8 +278,10 @@ export class AccessExchangeRoom {
 			response = {
 				...metadata,
 				outcome: "delta",
-				serverStateVector: Y.encodeStateVector(this.document),
-				update: Y.encodeStateAsUpdate(this.document, input.clientStateVector),
+				...(uploadDelta ?? {
+					serverStateVector: Y.encodeStateVector(this.document),
+					update: Y.encodeStateAsUpdate(this.document, input.clientStateVector),
+				}),
 				uploadAck: upload && {
 					batchId: upload.batchId,
 					payloadSha256: upload.payloadSha256,
@@ -242,12 +291,23 @@ export class AccessExchangeRoom {
 					durable: true,
 				},
 			};
-			if (!await this.persistence.flushThrough(committedRevision)) {
+		}
+		const encoded = encodeExchangeResponse(response);
+		if (!noChange) {
+			if (this.pendingResponseBytes + encoded.byteLength > MAX_REQUEST_FRAME_BYTES) {
 				return json({ error: "storage_unavailable" }, 503);
+			}
+			this.pendingResponseBytes += encoded.byteLength;
+			try {
+				if (!await this.persistence.flushThrough(committedRevision)) {
+					return json({ error: "storage_unavailable" }, 503);
+				}
+			} finally {
+				this.pendingResponseBytes -= encoded.byteLength;
 			}
 		}
 		if (Date.now() >= expiresAt || signal.aborted) return json({ error: "access_required" }, 401);
-		return new Response(encodeExchangeResponse(response), {
+		return new Response(encoded, {
 			headers: { "Content-Type": ACCESS_SYNC_MEDIA_TYPE, "Cache-Control": "no-store" },
 		});
 	}

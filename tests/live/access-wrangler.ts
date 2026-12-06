@@ -170,6 +170,12 @@ try {
 	await waitFor(() => mobile.doc.getText("plain-test-note").toString() === "a change", "peer did not receive deletion");
 	assert.deepEqual([...desktop.errors, ...mobile.errors], []);
 	console.log("PASS two real HTTP providers exchanged an edit and an equal-vector deletion with durable receipts");
+	const censusPath = vaultPath + "/debug/recent?census=1";
+	assert.equal((await request(censusPath, member)).status, 403);
+	const ownerCensus = await request(censusPath, owner);
+	assert.equal(ownerCensus.status, 200);
+	const census = readField(await ownerCensus.json(), "crdtFootprint");
+	assert(census && typeof census === "object");
 
 	page.hidden = true;
 	page.dispatchEvent(new Event("visibilitychange"));
@@ -184,6 +190,10 @@ try {
 		`resumed mobile client did not deliver its edit (provider errors: ${mobile.errors.join(", ")})`);
 	await waitFor(() => desktop.doc.getText("mobile-offline-note").toString() === "made while suspended", "peer did not receive the resumed edit");
 	console.log("PASS simulated mobile backgrounding stopped requests and resume delivered the retained edit");
+	const cachedCensus = await request(censusPath, owner);
+	assert.equal(cachedCensus.status, 200);
+	assert.deepEqual(readField(await cachedCensus.json(), "crdtFootprint"), census);
+	console.log("PASS owner census is cached across edits and unavailable to members");
 
 	const blob = Buffer.from("local Wrangler attachment\n");
 	const hash = createHash("sha256").update(blob).digest("hex");
@@ -212,6 +222,7 @@ try {
 	const snapshotIndexes = readField(await snapshots.json(), "snapshots");
 	assert(Array.isArray(snapshotIndexes));
 	assert.equal(readField(snapshotIndexes[0], "markdownFileCount"), 1);
+	assert.equal(readField(snapshotIndexes[0], "referencedBlobHashes"), undefined);
 	assert.equal((await jsonPost(vaultPath + "/snapshots", owner, {})).status, 429);
 	console.log("PASS authenticated attachment upload/download and snapshot creation against local R2");
 

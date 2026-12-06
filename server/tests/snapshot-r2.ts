@@ -126,7 +126,7 @@ async function test2_poisonedPointer(): Promise<void> {
 
 	// Manually write a poisoned latest-index.json (no corresponding payload)
 	const fakeIndex: SnapshotIndex = {
-		snapshotId: "fake-snap-id",
+		snapshotId: `${Date.parse("2026-05-27T00:00:00Z").toString(36)}-aabbccdd`,
 		vaultId,
 		createdAt: "2026-05-27T00:00:00Z",
 		day: "2026-05-27",
@@ -308,7 +308,7 @@ async function test6_retentionLegacyProtection(): Promise<void> {
 
 	// Create a "legacy" snapshot by writing directly to R2 (no reason field)
 	const legacyIndex: SnapshotIndex = {
-		snapshotId: "legacy-snap-001",
+		snapshotId: `${Date.parse("2024-01-15T00:00:00Z").toString(36)}-aabbccdd`,
 		vaultId,
 		createdAt: "2024-01-15T00:00:00Z",
 		day: "2024-01-15",

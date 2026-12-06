@@ -78,7 +78,7 @@ import {
 	runTeardownStages,
 } from "./runtime/teardownLifecycle";
 import { EditorWorkspaceOrchestrator } from "./runtime/editorWorkspaceOrchestrator";
-import { SetupLinkController } from "./runtime/setupLinkController";
+import { confirmSetupLink, SetupLinkController } from "./runtime/setupLinkController";
 import { TraceRuntimeController } from "./runtime/traceRuntimeController";
 import { registerCommands } from "./commands";
 import {
@@ -465,7 +465,11 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		});
 		this.setupLinkController = new SetupLinkController({
 			getSettings: () => this.settings,
-			updateSettings: (mutator, reason) => this.updateSettings(mutator, reason),
+			confirmSetup: (details) => confirmSetupLink(this.app, details),
+			updateSettings: async (mutator, reason) => {
+				if (this.teardownLifecycle.isClosing) return;
+				await this.updateSettings(mutator, reason);
+			},
 		});
 		this.registerObsidianProtocolHandler(SETUP_ACTION, (params) => {
 			void this.setupLinkController?.handleSetupLink(params);

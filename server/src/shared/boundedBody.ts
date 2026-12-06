@@ -1,6 +1,6 @@
 export class BodyLimitError extends Error {}
 
-export async function readBoundedBody(message: Request | Response, limit: number): Promise<ArrayBuffer> {
+export async function readBoundedBody(message: Request | Response, limit: number, signal?: AbortSignal): Promise<ArrayBuffer> {
 	const length = message.headers.get("content-length");
 	if (length !== null && /^\d+$/.test(length) && Number(length) > limit) {
 		void message.body?.cancel().catch(() => {});
@@ -8,21 +8,27 @@ export async function readBoundedBody(message: Request | Response, limit: number
 	}
 	const reader = message.body?.getReader();
 	if (!reader) return new ArrayBuffer(0);
+	const cancel = () => { void reader.cancel().catch(() => {}); };
 	const chunks: Uint8Array[] = [];
 	let total = 0;
 	try {
+		if (signal?.aborted) cancel();
+		signal?.addEventListener("abort", cancel, { once: true });
+		signal?.throwIfAborted();
 		while (true) {
 			// Fetch bodies deliver bytes. The Worker ReadableStream type defaults to any.
 			const chunk = await reader.read() as ReadableStreamReadResult<Uint8Array>;
+			signal?.throwIfAborted();
 			if (chunk.done) break;
 			total += chunk.value.byteLength;
 			if (total > limit) {
-				void reader.cancel().catch(() => {});
+				cancel();
 				throw new BodyLimitError("Body exceeds the byte limit");
 			}
 			if (chunk.value.byteLength) chunks.push(chunk.value);
 		}
 	} finally {
+		signal?.removeEventListener("abort", cancel);
 		reader.releaseLock();
 	}
 	const bytes = new Uint8Array(total);

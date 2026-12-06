@@ -40,7 +40,7 @@ export interface SnapshotIndex {
 	blobFileCount: number;
 	crdtSizeBytes: number;
 	crdtRawSizeBytes: number;
-	referencedBlobHashes: string[];
+	referencedBlobHashes?: string[];
 	triggeredBy?: string;
 	stateVectorHash?: string;
 	semanticHash?: string;

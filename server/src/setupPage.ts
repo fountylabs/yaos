@@ -459,6 +459,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
 	    });
 
 	    claimButton.addEventListener("click", async () => {
+	      if (!window.confirm("Claim this YAOS server? Save the shared token after claiming so you can connect your devices.")) return;
 	      claimButton.disabled = true;
 	      statusEl.textContent = "Claiming server...";
 	      const token = randomToken();
@@ -468,7 +469,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
 	        const res = await fetch("/claim", {
 	          method: "POST",
 	          headers: { "Content-Type": "application/json", "X-YAOS-CSRF": "1" },
-	          body: JSON.stringify({ token, vaultId }),
+	          body: JSON.stringify({ token, vaultId, confirmClaim: true }),
 	        });
 
         const data = await res.json().catch(() => null);

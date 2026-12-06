@@ -213,7 +213,8 @@ export function decodeExchangeResponse(frame: Uint8Array): ExchangeResponse {
 }
 
 export async function payloadSha256(update: Uint8Array): Promise<string> {
-	const bytes = new Uint8Array(update);
+	const bytes = update.buffer instanceof ArrayBuffer
+		? new Uint8Array(update.buffer, update.byteOffset, update.byteLength) : new Uint8Array(update);
 	const digest = await crypto.subtle.digest("SHA-256", bytes);
 	return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
 }

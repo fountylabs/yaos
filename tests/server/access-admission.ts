@@ -4,7 +4,8 @@ import worker from "../../server/src/index";
 import { invalidateStoredServerConfigCache } from "../../server/src/routes/auth";
 import { INTERNAL_EXCHANGE_PATH } from "../../server/src/routes/exchange";
 import type { Env } from "../../server/src/routes/types";
-import { ACCESS_SYNC_MEDIA_TYPE, MAX_UPDATE_BYTES, MAX_WAIT_MS } from "../../server/src/shared/accessExchange";
+import { ACCESS_SYNC_MEDIA_TYPE, MAX_WAIT_MS } from "../../server/src/shared/accessExchange";
+import { MAX_ROOM_STATE_BYTES } from "../../server/src/shared/documentLimits";
 import { suite } from "../harness";
 import { FakeR2Bucket, makeConfigNamespace, makeEnv, makeTrapNamespace } from "../mocks/workerEnv";
 
@@ -161,12 +162,15 @@ s.test("same-origin claim and native capability requests reach only their intend
 	});
 	const { env, untouched } = fixtures({ YAOS_CONFIG: config });
 	const jwt = assertion();
-	const browser = await worker.fetch(new Request(origin + "/claim", {
+	const claim = (confirmClaim: boolean) => new Request(origin + "/claim", {
 		method: "POST",
 		headers: { "Cf-Access-Jwt-Assertion": jwt, Cookie: "CF_Authorization=access", "Content-Type": "application/json",
 			"X-YAOS-CSRF": "1", Origin: origin },
-		body: JSON.stringify({ token: "a".repeat(32), vaultId: "room" }),
-	}), env);
+		body: JSON.stringify({ token: "a".repeat(32), vaultId: "room", confirmClaim }),
+	});
+	await expectError(claim(false), env, 400, "claim_confirmation_required");
+	assert.deepEqual(calls, ["/__yaos/config"]);
+	const browser = await worker.fetch(claim(true), env);
 	assert.equal(browser.status, 200);
 	const claimed: { obsidianUrl: string } = await browser.json();
 	assert.match(claimed.obsidianUrl, /^obsidian:\/\/yaos-access\?/);
@@ -179,9 +183,25 @@ s.test("same-origin claim and native capability requests reach only their intend
 	assert.equal(capability.headers.get("Access-Control-Allow-Credentials"), null);
 	const caps: { authMode: string; httpSync: unknown; socketTicketAuth: boolean } = await capability.json();
 	assert.equal(caps.authMode, "access-plus-yaos");
-	assert.deepEqual(caps.httpSync, { protocolVersion: 1, maxUpdateBytes: MAX_UPDATE_BYTES, maxWaitMs: MAX_WAIT_MS });
+	assert.deepEqual(caps.httpSync, { protocolVersion: 1, maxUpdateBytes: MAX_ROOM_STATE_BYTES, maxWaitMs: MAX_WAIT_MS });
 	assert.equal(caps.socketTicketAuth, false);
 	invalidateStoredServerConfigCache();
+	untouched();
+});
+
+s.test("setup and pairing pages disallow framing, and census is owner-only", async () => {
+	const { env, untouched } = fixtures({ SYNC_TOKEN: shared });
+	for (const path of ["/", "/mobile-setup"]) {
+		const response = await worker.fetch(new Request(origin + path, {
+			headers: { "Cf-Access-Jwt-Assertion": assertion(), Cookie: "CF_Authorization=access" },
+		}), env);
+		assert.equal(response.status, 200);
+		assert.equal(response.headers.get("X-Frame-Options"), "DENY");
+		assert.equal(response.headers.get("Content-Security-Policy"), "frame-ancestors 'none'");
+	}
+	await expectError(new Request(origin + "/vault/room/debug/recent?census=1", {
+		headers: { "Cf-Access-Jwt-Assertion": assertion({ email: "member@example.test" }), "X-YAOS-Token": shared },
+	}), env, 403, "permission_denied");
 	untouched();
 });
 

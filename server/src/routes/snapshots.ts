@@ -10,6 +10,7 @@ import {
 import type { Env, JsonResponse } from "./types";
 
 interface SnapshotRouteOptions {
+	subject?: string;
 	recordVaultTrace(
 		env: Env,
 		vaultId: string,
@@ -41,7 +42,7 @@ export async function handleSnapshotRoute(
 		const res = await stub.fetch(`https://internal/__yaos/snapshot-${manual ? "manual" : "maybe"}`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ device }),
+			body: JSON.stringify({ device, subject: options.subject }),
 		});
 		if (!res.ok) return res;
 		const result = await res.json() as SnapshotResult;

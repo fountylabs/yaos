@@ -1,7 +1,7 @@
 import * as Y from "yjs";
 import { YServer } from "y-partyserver";
 import { BodyLimitError, readBoundedJson } from "./shared/boundedBody";
-import { MAX_ROOM_STATE_BYTES, withinRoomBudget } from "./shared/documentLimits";
+import { decodeBoundedUpdate, DocumentLimitError, withinRoomBudget, withinRoomStructureBudget } from "./shared/documentLimits";
 import type { Connection, ConnectionContext, WSMessage } from "partyserver";
 import { runSerialized, runSingleFlight } from "./asyncConcurrency";
 import {
@@ -16,6 +16,7 @@ import {
 	hasSnapshotForDay,
 	getLatestSnapshotIndex,
 	verifySnapshotExists,
+	today,
 	SnapshotQuotaError,
 	applyRetention,
 	type SnapshotResult,
@@ -124,6 +125,7 @@ export class VaultSyncServer extends YServer<Env> {
 	private exchangeIdentity?: Promise<string>;
 	private snapshotMaybeChain: Promise<void> = Promise.resolve();
 	private snapshotInFlight = false;
+	private censusCache: { expiresAt: number; result: ReturnType<VaultSyncServer["getCrdtFootprint"]> } | undefined;
 	private roomMeta: RoomMeta | null = null;
 	private readonly traceRateLimiter = new TraceRateLimiter();
 	private readonly svEchoCounters: SvEchoCounters = {
@@ -148,6 +150,7 @@ export class VaultSyncServer extends YServer<Env> {
 	 * refusal is diagnosable without reading logs.
 	 */
 	private loadFailure: string | null = null;
+	private loadedUpdateRejected = false;
 
 	/** Tombstone-reap observability fields. */
 	private tombstoneReapAttempted = false;
@@ -302,10 +305,7 @@ export class VaultSyncServer extends YServer<Env> {
 		const candidate = new Y.Doc();
 		try {
 			const update = readSyncUpdate(message);
-			if (update.byteLength > MAX_ROOM_STATE_BYTES) {
-				connection.close(1009, "payload_too_large");
-				return false;
-			}
+			decodeBoundedUpdate(update);
 			Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.document));
 			Y.applyUpdate(candidate, update);
 			if (candidate.store.pendingStructs || candidate.store.pendingDs) {
@@ -315,8 +315,9 @@ export class VaultSyncServer extends YServer<Env> {
 			if (withinRoomBudget(candidate)) return true;
 			connection.close(1009, "payload_too_large");
 			return false;
-		} catch {
-			connection.close(1008, "invalid_update");
+		} catch (error) {
+			if (error instanceof DocumentLimitError) connection.close(1009, "payload_too_large");
+			else connection.close(1008, "invalid_update");
 			return false;
 		} finally {
 			candidate.destroy();
@@ -373,7 +374,7 @@ export class VaultSyncServer extends YServer<Env> {
 				svEcho: { ...this.svEchoCounters },
 				persistence: serverHealth,
 				documentSummary: this.documentLoaded ? this.getDocumentSummary() : null,
-				crdtFootprint: wantCensus && this.documentLoaded ? this.getCrdtFootprint() : null,
+				crdtFootprint: wantCensus && this.documentLoaded ? this.getCachedCrdtFootprint() : null,
 				storage: {
 					coldLoadDurationMs: this.coldLoadDurationMs,
 					oversizedDeltaCount: this.oversizedDeltaCount,
@@ -525,6 +526,7 @@ export class VaultSyncServer extends YServer<Env> {
 
 	private async ensureDocumentLoaded(): Promise<void> {
 		if (this.documentLoaded) return;
+		if (this.loadedUpdateRejected) throw new Error("Stored Yjs state cannot be served");
 		const gate = { inFlight: this.loadPromise };
 		const run = runSingleFlight(gate, async () => {
 			if (this.documentLoaded) return;
@@ -566,11 +568,24 @@ export class VaultSyncServer extends YServer<Env> {
 			const sqlHasData = sqlState.snapshot !== null || sqlState.journalUpdates.length > 0;
 
 			if (sqlHasData) {
-				if (sqlState.snapshot) {
-					Y.applyUpdate(this.document, sqlState.snapshot);
-				}
-				for (const update of sqlState.journalUpdates) {
-					Y.applyUpdate(this.document, update);
+				try {
+					const updates = sqlState.snapshot ? [sqlState.snapshot, ...sqlState.journalUpdates] : sqlState.journalUpdates;
+					for (const update of updates) {
+						decodeBoundedUpdate(update);
+						Y.applyUpdate(this.document, update);
+						if (!withinRoomStructureBudget(this.document)) throw new DocumentLimitError("Stored room exceeds its limits");
+					}
+					if (!withinRoomBudget(this.document)) throw new DocumentLimitError("Stored room exceeds its limits");
+					if (this.document.store.pendingStructs || this.document.store.pendingDs) {
+						throw new Error("Stored room has unresolved Yjs dependencies");
+					}
+				} catch {
+					// Leave the original checkpoint and journal untouched. A
+					// partial in-memory load must never be served or retried.
+					this.loadedUpdateRejected = true;
+					this.loadFailure = "Stored Yjs state cannot be served. Restore a known-good room backup.";
+					this.getPersistenceCoordinator().health.status = "degraded";
+					throw new Error(this.loadFailure);
 				}
 
 				const loadedSV = Y.encodeStateVector(this.document);
@@ -780,6 +795,14 @@ export class VaultSyncServer extends YServer<Env> {
 	 * This walks every struct and fully re-encodes the document, so it is far
 	 * too expensive for the periodic debug poll and is opt-in only.
 	 */
+	private getCachedCrdtFootprint(): ReturnType<VaultSyncServer["getCrdtFootprint"]> {
+		const now = Date.now();
+		if (!this.censusCache || this.censusCache.expiresAt <= now) {
+			this.censusCache = { expiresAt: now + 60_000, result: this.getCrdtFootprint() };
+		}
+		return this.censusCache.result;
+	}
+
 	private getCrdtFootprint(): {
 		clients: number;
 		structs: number;
@@ -1073,14 +1096,43 @@ export class VaultSyncServer extends YServer<Env> {
 				return manual ? json({ error: "snapshot_rate_limited" }, 429)
 					: json({ status: "noop", reason: "Snapshot check already ran recently" });
 			}
+			const body = await readBoundedJson(request, 4096) as { device?: string; subject?: string } | null;
+			if (!manual) {
+				const day = today();
+				if (await this.ctx.storage.get<string>("snapshot:daily-created") === day) {
+					return json({ status: "noop", reason: "Automatic snapshot already taken today" });
+				}
+				await this.ctx.storage.put(cooldownKey, now + 60_000);
+				await this.ensureDocumentLoaded();
+				const result = await this.createDailySnapshotMaybe(body?.device);
+				if (result.status === "created") await this.ctx.storage.put("snapshot:daily-created", result.index?.day ?? day);
+				return json(result);
+			}
+			// Store a bounded hourly ledger. The room-wide one-minute cooldown
+			// bounds the number of entries even if every request has a new identity.
+			const hour = Math.floor(now / 3_600_000);
+			const subjectKey = await sha256Hex(new TextEncoder().encode(body?.subject ?? "legacy"));
+			const storedQuota = await this.ctx.storage.get<{ hour: number; counts: Record<string, number> }>("snapshot:manual-quota");
+			const quota = storedQuota?.hour === hour ? storedQuota : { hour, counts: {} };
+			const used = quota.counts[subjectKey] ?? 0;
+			if (used >= 4) return json({ error: "snapshot_rate_limited" }, 429);
 			await this.ctx.storage.put(cooldownKey, now + 60_000);
-			const body = await readBoundedJson(request, 4096) as { device?: string } | null;
 			await this.ensureDocumentLoaded();
-			if (!manual) return json(await this.createDailySnapshotMaybe(body?.device));
 			const vaultId = this.getRoomId();
 			const previous = await getLatestSnapshotIndex(vaultId, bucket);
+			const rawUpdate = Y.encodeStateAsUpdate(this.document);
+			const hash = await sha256Hex(rawUpdate);
+			if (previous?.pinned && previous.fullUpdateHash === hash && await verifySnapshotExists(vaultId, previous, bucket)) {
+				return json({
+					status: "noop", reason: "An identical pinned snapshot already exists", snapshotId: previous.snapshotId,
+					snapshotIdenticalToLatest: true, semanticUnchanged: true,
+				});
+			}
+			quota.counts[subjectKey] = used + 1;
+			await this.ctx.storage.put("snapshot:manual-quota", quota);
 			const index = await createSnapshot(this.document, vaultId, bucket, {
 				triggeredBy: body?.device, reason: "manual", pinned: true,
+				precomputedRawUpdate: rawUpdate, precomputedFullUpdateHash: hash,
 			});
 			const identical = !!previous?.fullUpdateHash && previous.fullUpdateHash === index.fullUpdateHash;
 			return json({

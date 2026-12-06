@@ -448,8 +448,11 @@ async function main(): Promise<void> {
 	s.section("Daily snapshots recover capacity through retention");
 	const vaultId = "test-vault";
 	const bucket = new FakeR2Bucket();
-	const old = makeSnapshot("expired", "2000-01-01T00:00:00Z");
-	const pinned = makeSnapshot("pinned", "2000-01-02T00:00:00Z", { reason: "manual", pinned: true });
+	const expiredAt = "2000-01-01T00:00:00Z";
+	const pinnedAt = "2000-01-02T00:00:00Z";
+	const datedId = (date: string) => `${Date.parse(date).toString(36)}-aabbccdd`;
+	const old = { ...makeSnapshot(datedId(expiredAt), expiredAt), vaultId };
+	const pinned = { ...makeSnapshot(datedId(pinnedAt), pinnedAt, { reason: "manual", pinned: true }), vaultId };
 	const oldPrefix = snapshotPrefix(vaultId, old.day, old.snapshotId);
 	const pinnedPrefix = snapshotPrefix(vaultId, pinned.day, pinned.snapshotId);
 	for (const [index, prefix] of [[old, oldPrefix], [pinned, pinnedPrefix]] as const) {
@@ -468,6 +471,23 @@ async function main(): Promise<void> {
 		s.check(bucket.objects.size <= 512, "snapshot inventory remains within quota");
 	} finally {
 		doc.destroy();
+	}
+
+	s.section("Manual snapshot quota leaves room for automatic backups");
+	const reservedBucket = new FakeR2Bucket();
+	for (let i = 0; i < 446; i++) {
+		reservedBucket.objects.set(`v1/${vaultId}/snapshots/fixture-${i}`, new Uint8Array());
+	}
+	const reservedDoc = new Y.Doc();
+	try {
+		const error = await createSnapshot(reservedDoc, vaultId, reservedBucket, { reason: "manual" })
+			.then(() => null, (failure: unknown) => failure);
+		s.check(error instanceof Error && error.constructor.name === "SnapshotQuotaError", "manual creation respects the recovery reserve");
+		s.check(reservedBucket.puts.length === 0, "rejected snapshot allocates no objects");
+		const daily = await createSnapshot(reservedDoc, vaultId, reservedBucket);
+		s.check(daily.reason === "daily", "automatic backup can use the reserve");
+	} finally {
+		reservedDoc.destroy();
 	}
 }
 

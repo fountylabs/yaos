@@ -1,10 +1,12 @@
 import { requestMediaType } from "./access";
 import { json } from "./http";
-import { ACCESS_SYNC_MEDIA_TYPE, MAX_EXCHANGE_BYTES } from "../shared/accessExchange";
+import { ACCESS_SYNC_MEDIA_TYPE, MAX_EXCHANGE_BYTES, MAX_UPDATE_BYTES } from "../shared/accessExchange";
+import { MAX_ROOM_STATE_BYTES } from "../shared/documentLimits";
 import type { Env } from "./types";
 
 export const INTERNAL_EXCHANGE_PATH = "/__yaos/access-exchange";
 export const INTERNAL_EXCHANGE_LENGTH = "X-YAOS-Internal-Content-Length";
+export const MAX_REQUEST_FRAME_BYTES = MAX_EXCHANGE_BYTES - MAX_UPDATE_BYTES + MAX_ROOM_STATE_BYTES;
 
 export async function forwardExchange(
 	request: Request,
@@ -18,7 +20,7 @@ export async function forwardExchange(
 		return legacyVersion ? json({ error: "update_required" }, 409) : json({ error: "invalid_request" }, 415);
 	}
 	const rawLength = request.headers.get("Content-Length");
-	if (rawLength !== null && (!/^\d+$/.test(rawLength) || Number(rawLength) > MAX_EXCHANGE_BYTES)) {
+	if (rawLength !== null && (!/^\d+$/.test(rawLength) || Number(rawLength) > MAX_REQUEST_FRAME_BYTES)) {
 		return json({ error: "payload_too_large" }, 413);
 	}
 	if (!request.body) return json({ error: "invalid_request" }, 400);

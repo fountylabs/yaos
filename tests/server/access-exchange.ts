@@ -9,6 +9,7 @@ import {
 	type ExchangeRequest,
 } from "../../server/src/shared/accessExchange";
 import { SERVER_SCHEMA_VERSION } from "../../server/src/version";
+import { INTERNAL_EXCHANGE_LENGTH } from "../../server/src/routes/exchange";
 import { suite } from "../harness";
 
 const s = suite("access-exchange");
@@ -62,19 +63,87 @@ function call(
 	input: Partial<ExchangeRequest> = {},
 	signal?: AbortSignal,
 	expiresAt = Date.now() + 60_000,
+	subject = "access-subject",
 ) {
+	const frame = encodeExchangeRequest({
+		protocolVersion: 1, documentSchemaVersion: SERVER_SCHEMA_VERSION, requestId: `test-${sequence++}`,
+		clientInstanceId: "device-a", expectedRoomIdentity: identity, cursor: null,
+		clientStateVector: emptyVector, waitMs: 0,
+		...input,
+	});
 	return session.fetch(new Request("https://internal/__yaos/access-exchange", {
 		method: "POST",
-		headers: { "Content-Type": ACCESS_SYNC_MEDIA_TYPE },
+		headers: { "Content-Type": ACCESS_SYNC_MEDIA_TYPE, [INTERNAL_EXCHANGE_LENGTH]: String(frame.byteLength) },
 		signal,
-		body: encodeExchangeRequest({
-			protocolVersion: 1, documentSchemaVersion: SERVER_SCHEMA_VERSION, requestId: `test-${sequence++}`,
-			clientInstanceId: "device-a", expectedRoomIdentity: identity, cursor: null,
-			clientStateVector: emptyVector, waitMs: 0,
-			...input,
-		}),
-	}), "access-subject", expiresAt);
+		body: frame,
+	}), subject, expiresAt);
 }
+
+s.test("four waiting devices for one identity leave room for another identity", async () => {
+	const { exchange } = room();
+	const { cursor } = await read(await call(exchange));
+	const abort = new AbortController();
+	const polls = Array.from({ length: 4 }, (_, i) =>
+		call(exchange, { cursor, waitMs: 1000, clientInstanceId: `device-${i}` }, abort.signal));
+	try {
+		await delay(10);
+		await expectError(await call(exchange, { clientInstanceId: "new-device" }), 503, "storage_unavailable");
+		const peer = await read(await call(exchange, { cursor }, undefined, undefined, "another-subject"));
+		assert.equal(peer.outcome, "no_change");
+	} finally {
+		abort.abort();
+		await Promise.all(polls);
+	}
+});
+
+s.test("a large frame keeps its reservation until the durable response is ready", async () => {
+	const { exchange, store } = room();
+	const ready = gate();
+	const release = gate();
+	store.confirmCommit = () => {
+		ready.open();
+		return release.promise;
+	};
+	const local = new Y.Doc();
+	local.getText("large-note").insert(0, "a".repeat(300 * 1024));
+	const first = await batch(Y.encodeStateAsUpdate(local), "large");
+	const pending = call(exchange, { upload: first, clientStateVector: Y.encodeStateVector(local) });
+	try {
+		await ready.promise;
+		await expectError(await call(exchange, {
+			upload: first, clientInstanceId: "other-device",
+		}, undefined, undefined, "another-subject"), 503, "storage_unavailable");
+	} finally {
+		release.open();
+	}
+	const response = await read(await pending);
+	if (response.outcome !== "delta") throw new Error("missing receipt");
+	assert.equal(response.uploadAck?.durable, true);
+	assert.equal(store.reopen().getText("large-note").length, 300 * 1024);
+});
+
+s.test("a second device for the same identity cannot open a parallel upload", async () => {
+	const commitStarted = gate();
+	const commitAllowed = gate();
+	const { exchange, store } = room();
+	store.confirmCommit = () => {
+		commitStarted.open();
+		return commitAllowed.promise;
+	};
+	const local = new Y.Doc();
+	local.getText("note").insert(0, "first edit");
+	const upload = await batch(Y.encodeStateAsUpdate(local), "first");
+	const pending = call(exchange, { upload });
+	try {
+		await commitStarted.promise;
+		await expectError(await call(exchange, {
+			upload, clientInstanceId: "second-device",
+		}), 503, "storage_unavailable");
+	} finally {
+		commitAllowed.open();
+	}
+	assert.equal((await read(await pending)).outcome, "delta");
+});
 
 async function read(response: Response) {
 	assert.equal(response.status, 200);

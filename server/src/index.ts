@@ -22,12 +22,9 @@ import { handleSyncSocketRoute, parseSyncPath } from "./routes/syncSocket";
 import { handleTicketRoute } from "./routes/ticket";
 import { fetchVaultDebug, recordVaultTrace, compactVault } from "./routes/trace";
 import type { AuthState, AuthStateCached, Env } from "./routes/types";
+import { validRoomId } from "./shared/roomId";
 
 const LOG_PREFIX = "[yaos-sync:worker]";
-
-function validRoomId(id: string): boolean {
-	return id.length > 0 && id.length <= 180 && id !== "." && id !== ".." && !/[/\\\p{Cc}]/u.test(id);
-}
 
 function allowedRooms(env: Env): string[] {
 	const ids = [...new Set(env.YAOS_VAULT_IDS?.split(",").map((entry) => entry.trim()).filter(Boolean))];
@@ -505,7 +502,9 @@ const worker = {
 					response = cors(await forwardExchange(req, env, vaultId, access));
 				} else if (resource === "debug" && req.method === "GET" && rest[0] === "recent") {
 					const census = new URL(req.url).searchParams.get("census") === "1";
-					response = cors(await fetchVaultDebug(env, vaultId, census));
+					response = cors(census && access && !access.owner
+						? json({ error: "permission_denied" }, 403)
+						: await fetchVaultDebug(env, vaultId, census));
 				} else if (resource === "debug" && req.method === "POST" && rest[0] === "compact") {
 					response = cors(await compactVault(env, vaultId));
 				} else if (resource === "auth" && rest[0] === "ticket" && req.method === "POST") {
@@ -514,6 +513,7 @@ const worker = {
 					response = cors(await handleBlobRoute(env, vaultId, req, rest, json));
 				} else if (resource === "snapshots") {
 					response = cors(await handleSnapshotRoute(env, vaultId, req, rest, json, {
+						subject: access?.subject,
 						recordVaultTrace,
 					}));
 				} else {

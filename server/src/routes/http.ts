@@ -39,6 +39,8 @@ export function html(body: string, status = 200): Response {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
 			"Cache-Control": "no-store",
+			"Content-Security-Policy": "frame-ancestors 'none'",
+			"X-Frame-Options": "DENY",
 		},
 	});
 }
