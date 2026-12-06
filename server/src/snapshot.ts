@@ -67,16 +67,7 @@ export interface CreateSnapshotOptions {
 	reason?: SnapshotReason;
 	/** Explicitly set pinned status. Defaults: manual=true, daily=false. */
 	pinned?: boolean;
-	/**
-	 * Precomputed raw CRDT update to avoid double-encoding.
-	 * If provided, createSnapshot will not call Y.encodeStateAsUpdate again.
-	 */
-	precomputedRawUpdate?: Uint8Array;
-	/**
-	 * Precomputed SHA-256 hex of the raw update.
-	 * Must correspond to precomputedRawUpdate if both are provided.
-	 */
-	precomputedFullUpdateHash?: string;
+	prepared?: Awaited<ReturnType<typeof prepareSnapshot>>;
 }
 
 // -------------------------------------------------------------------
@@ -284,6 +275,32 @@ function summarizeIndex(index: SnapshotIndex): SnapshotSummary {
 	};
 }
 
+export async function prepareSnapshot(document: Y.Doc) {
+	// Capture the raw state and all index inputs in the same synchronous turn.
+	// Other requests can modify the document while the hashes are pending.
+	const rawUpdate = Y.encodeStateAsUpdate(document);
+	if (rawUpdate.byteLength > MAX_SNAPSHOT_DOCUMENT_BYTES) throw new SnapshotQuotaError();
+	const pathToBlob = document.getMap<unknown>("pathToBlob");
+	const referencedBlobHashes = new Set<string>();
+	pathToBlob.forEach((ref: unknown) => {
+		if (!ref || typeof ref !== "object" || !("hash" in ref)) return;
+		const hash = (ref as { hash?: unknown }).hash;
+		if (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash)) referencedBlobHashes.add(hash);
+	});
+	const schemaVersion = document.getMap("sys").get("schemaVersion");
+	const markdownFileCount = countSnapshotNotes(document);
+	const blobFileCount = pathToBlob.size;
+	const [fullUpdateHash, structureHash] = await Promise.all([
+		sha256Hex(rawUpdate),
+		computeStructureHash(document),
+	]);
+	return {
+		rawUpdate, fullUpdateHash, structureHash, markdownFileCount, blobFileCount,
+		schemaVersion: typeof schemaVersion === "number" ? schemaVersion : undefined,
+		referencedBlobHashes: [...referencedBlobHashes],
+	};
+}
+
 function discardObject(object: R2ObjectBody): void {
 	void object.body?.cancel().catch(() => {});
 }
@@ -406,44 +423,18 @@ export async function createSnapshot(
 	const snapshotId = generateSnapshotId();
 	const prefix = snapshotPrefix(vaultId, day, snapshotId);
 
-	// Use precomputed raw update if available (avoids double O(doc) encode)
-	const rawUpdate = opts.precomputedRawUpdate ?? Y.encodeStateAsUpdate(ydoc);
-	if (rawUpdate.byteLength > MAX_SNAPSHOT_DOCUMENT_BYTES) throw new SnapshotQuotaError();
+	const { rawUpdate, ...capturedIndex } = opts.prepared ?? await prepareSnapshot(ydoc);
 	const compressed = gzipSync(rawUpdate);
 
-	const pathToBlob = ydoc.getMap<unknown>("pathToBlob");
-	const sys = ydoc.getMap<unknown>("sys");
-
-	const referencedBlobHashes = new Set<string>();
-	pathToBlob.forEach((ref: unknown) => {
-		if (!ref || typeof ref !== "object" || !("hash" in ref)) return;
-		const hash = (ref as { hash?: unknown }).hash;
-		if (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash)) {
-			referencedBlobHashes.add(hash);
-		}
-	});
-
-	const [fullUpdateHash, structureHash] = await Promise.all([
-		opts.precomputedFullUpdateHash
-			? Promise.resolve(opts.precomputedFullUpdateHash)
-			: sha256Hex(rawUpdate),
-		computeStructureHash(ydoc),
-	]);
-
 	const index: SnapshotIndex = {
+		...capturedIndex,
 		snapshotId,
 		vaultId,
 		createdAt: new Date().toISOString(),
 		day,
-		schemaVersion: sys.get("schemaVersion") as number | undefined,
-		markdownFileCount: countSnapshotNotes(ydoc),
-		blobFileCount: pathToBlob.size,
 		crdtSizeBytes: compressed.byteLength,
 		crdtRawSizeBytes: rawUpdate.byteLength,
-		referencedBlobHashes: [...referencedBlobHashes],
 		triggeredBy: opts.triggeredBy,
-		fullUpdateHash,
-		structureHash,
 		pinned,
 		reason,
 	};

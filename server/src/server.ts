@@ -15,6 +15,7 @@ import {
 	createSnapshot,
 	hasSnapshotForDay,
 	getLatestSnapshotIndex,
+	prepareSnapshot,
 	verifySnapshotExists,
 	today,
 	SnapshotQuotaError,
@@ -993,9 +994,8 @@ export class VaultSyncServer extends YServer<Env> {
 				// Cost: O(doc size) to encode + hash. Acceptable at daily frequency.
 				const latest = await getLatestSnapshotIndex(vaultId, bucket);
 				if (latest?.fullUpdateHash) {
-					const rawUpdate = Y.encodeStateAsUpdate(this.document);
-					const currentHash = await sha256Hex(rawUpdate);
-					if (latest.fullUpdateHash === currentHash) {
+					const prepared = await prepareSnapshot(this.document);
+					if (latest.fullUpdateHash === prepared.fullUpdateHash) {
 						// Before skipping: verify the pointed snapshot actually exists.
 						// A poisoned latest pointer (payload never written) would
 						// otherwise cause us to skip forever.
@@ -1018,8 +1018,7 @@ export class VaultSyncServer extends YServer<Env> {
 							triggeredBy,
 							reason: "daily",
 							pinned: false,
-							precomputedRawUpdate: rawUpdate,
-							precomputedFullUpdateHash: currentHash,
+							prepared,
 						},
 					);
 
@@ -1120,9 +1119,8 @@ export class VaultSyncServer extends YServer<Env> {
 			await this.ensureDocumentLoaded();
 			const vaultId = this.getRoomId();
 			const previous = await getLatestSnapshotIndex(vaultId, bucket);
-			const rawUpdate = Y.encodeStateAsUpdate(this.document);
-			const hash = await sha256Hex(rawUpdate);
-			if (previous?.pinned && previous.fullUpdateHash === hash && await verifySnapshotExists(vaultId, previous, bucket)) {
+			const prepared = await prepareSnapshot(this.document);
+			if (previous?.pinned && previous.fullUpdateHash === prepared.fullUpdateHash && await verifySnapshotExists(vaultId, previous, bucket)) {
 				return json({
 					status: "noop", reason: "An identical pinned snapshot already exists", snapshotId: previous.snapshotId,
 					snapshotIdenticalToLatest: true, semanticUnchanged: true,
@@ -1132,7 +1130,7 @@ export class VaultSyncServer extends YServer<Env> {
 			await this.ctx.storage.put("snapshot:manual-quota", quota);
 			const index = await createSnapshot(this.document, vaultId, bucket, {
 				triggeredBy: body?.device, reason: "manual", pinned: true,
-				precomputedRawUpdate: rawUpdate, precomputedFullUpdateHash: hash,
+				prepared,
 			});
 			const identical = !!previous?.fullUpdateHash && previous.fullUpdateHash === index.fullUpdateHash;
 			return json({

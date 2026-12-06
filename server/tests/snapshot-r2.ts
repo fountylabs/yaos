@@ -15,9 +15,11 @@
  */
 
 import { Miniflare } from "miniflare";
+import { gunzipSync } from "fflate";
 import * as Y from "yjs";
 import {
 	createSnapshot,
+	prepareSnapshot,
 	getLatestSnapshotIndex,
 	verifySnapshotExists,
 	listSnapshots,
@@ -182,8 +184,6 @@ async function test2_poisonedPointer(): Promise<void> {
 	const realIndex = await createSnapshot(doc, vaultId, bucket, {
 		reason: "daily",
 		pinned: false,
-		precomputedRawUpdate: rawUpdate,
-		precomputedFullUpdateHash: currentHash,
 	});
 
 	const realExists = await verifySnapshotExists(vaultId, realIndex, bucket);
@@ -272,17 +272,23 @@ async function test5_precomputedUpdate(): Promise<void> {
 	const vaultId = "test-vault-precompute";
 	const doc = makeDoc("Precomputed test");
 
-	const rawUpdate = Y.encodeStateAsUpdate(doc);
-	const hash = await sha256Hex(rawUpdate);
+	const firstHash = "a".repeat(64);
+	const blobs = doc.getMap("pathToBlob");
+	blobs.set("first.png", { hash: firstHash });
+	blobs.set("duplicate.png", { hash: firstHash });
+	const preparing = prepareSnapshot(doc);
+	blobs.set("later.png", { hash: "b".repeat(64) });
+	const prepared = await preparing;
 
 	const index = await createSnapshot(doc, vaultId, bucket, {
 		reason: "manual",
 		pinned: true,
-		precomputedRawUpdate: rawUpdate,
-		precomputedFullUpdateHash: hash,
+		prepared,
 	});
 
-	assertEqual(index.fullUpdateHash, hash, "snapshot uses precomputed hash");
+	assertEqual(index.fullUpdateHash, prepared.fullUpdateHash, "snapshot uses prepared hash");
+	assertEqual(index.blobFileCount, 2, "snapshot summary counts attachments when the document was captured");
+	assertEqual(index.referencedBlobHashes.join(","), firstHash, "snapshot inventory deduplicates shared hashes");
 	assertEqual(index.reason, "manual", "reason is manual");
 	assertEqual(index.pinned, true, "manual snapshot is pinned");
 
@@ -291,6 +297,14 @@ async function test5_precomputedUpdate(): Promise<void> {
 	const payloadObj = await bucket.get(`${prefix}/crdt.bin.gz`);
 	assert(payloadObj !== null, "payload exists");
 	assert(payloadObj!.size > 0, "payload is non-empty");
+	const restored = new Y.Doc();
+	try {
+		Y.applyUpdate(restored, gunzipSync(new Uint8Array(await payloadObj!.arrayBuffer())));
+		assertEqual(restored.getMap("pathToBlob").has("later.png"), false, "snapshot payload excludes later attachments");
+		assertEqual(restored.getMap("pathToBlob").size, index.blobFileCount, "snapshot payload and index agree");
+	} finally {
+		restored.destroy();
+	}
 
 	doc.destroy();
 }
