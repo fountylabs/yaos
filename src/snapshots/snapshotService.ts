@@ -219,7 +219,18 @@ export class SnapshotService {
 					const patterns = parseExcludePatterns(this.deps.getSettings().excludePatterns);
 					const configDir = this.deps.app.vault.configDir;
 					const allowed = (path: string) => isRemotePathAllowed(path, patterns, configDir);
-					const allowedMarkdown = markdownPaths.filter(allowed);
+					const diskMirror = this.deps.getDiskMirror();
+					const allowedMarkdown: string[] = [];
+					let skippedLocalCopies = 0;
+					for (const path of markdownPaths.filter(allowed)) {
+						try {
+							if (diskMirror?.hasPreservedMove(path)) await diskMirror.archivePreservedMove(path);
+							allowedMarkdown.push(path);
+						} catch (err) {
+							skippedLocalCopies++;
+							this.deps.log(`Restore skipped "${path}": could not archive local edits (${formatUnknown(err)})`);
+						}
+					}
 					const allowedBlobs = blobPaths.filter(allowed);
 					const backupDir = normalizePath(
 						`${this.deps.app.vault.configDir}/plugins/yaos/restore-backups/${new Date().toISOString().replace(/[:.]/g, "-")}`,
@@ -254,7 +265,7 @@ export class SnapshotService {
 					});
 
 					for (const path of allowedMarkdown) {
-						await this.deps.getDiskMirror()?.flushWrite(path, true);
+						await diskMirror?.flushWrite(path, true);
 					}
 
 					if (allowedBlobs.length > 0) {
@@ -271,6 +282,7 @@ export class SnapshotService {
 					if (result.markdownUndeleted > 0) parts.push(`${result.markdownUndeleted} files undeleted`);
 					if (result.blobsRestored > 0) parts.push(`${result.blobsRestored} attachments restored`);
 					if (backedUp > 0) parts.push(`backup in ${backupDir}`);
+					if (skippedLocalCopies > 0) parts.push(`${skippedLocalCopies} skipped because local edits could not be archived`);
 
 					const msg = parts.length > 0
 						? `Restore complete: ${parts.join(", ")}.`

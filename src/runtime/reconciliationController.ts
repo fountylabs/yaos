@@ -1,4 +1,5 @@
 import { App, MarkdownView, Notice, TFile } from "obsidian";
+import { markdownConflictArtifactPath } from "../sync/markdownConflictArtifact";
 import type { BlobSyncManager } from "../sync/blobSync";
 import type { DiskMirror } from "../sync/diskMirror";
 import {
@@ -490,9 +491,9 @@ export class ReconciliationController {
 					excludedCount++;
 					continue;
 				}
-				diskPresentPaths.add(file.path);
 				if (diskMirror.hasPreservedMove(file.path)) continue;
 				eligibleFiles.push(file);
+				diskPresentPaths.add(file.path);
 			}
 
 			let changed: TFile[] = [];
@@ -705,6 +706,7 @@ export class ReconciliationController {
 						},
 					});
 					await diskMirror.flushWrite(path);
+					if (diskMirror.hasPreservedMove(path)) continue;
 					flushedCreates++;
 					// Record settled baseline hash: CRDT content was written to disk
 					const ytext = vaultSync.getTextForPath(path);
@@ -1377,6 +1379,7 @@ export class ReconciliationController {
 		// guard so future reconcile/import treats it as a normal local file.
 		const diskMirror = this.deps.getDiskMirror();
 		if (diskMirror?.isPreservedUnresolved(file.path)) {
+			if (diskMirror.hasPreservedMove(file.path)) return;
 			diskMirror.clearPreservedUnresolved(file.path);
 		}
 
@@ -2510,7 +2513,7 @@ export class ReconciliationController {
 			);
 			return null;
 		}
-		const basePath = this.conflictArtifactPath(path, source);
+		const basePath = markdownConflictArtifactPath(path, this.deps.getSettings().deviceName, source);
 		for (let i = 0; i < 100; i++) {
 			const candidate = i === 0
 				? basePath
@@ -2532,34 +2535,6 @@ export class ReconciliationController {
 			return candidate;
 		}
 		throw new Error(`could not create conflict artifact for ${path}`);
-	}
-
-	private conflictArtifactPath(path: string, source?: "crdt" | "disk" | "editor"): string {
-		const slash = path.lastIndexOf("/");
-		const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
-		const name = slash >= 0 ? path.slice(slash + 1) : path;
-		const dot = name.toLowerCase().endsWith(".md") ? name.length - 3 : -1;
-		const base = dot >= 0 ? name.slice(0, dot) : name;
-		const ext = dot >= 0 ? name.slice(dot) : ".md";
-		// Cap device name to 50 chars to prevent overly long paths
-		const device = (this.deps.getSettings().deviceName
-			.replace(/[\\/:*?"<>|]/g, "-")
-			.trim() || "unknown-device").slice(0, 50);
-		const stamp = new Date().toISOString()
-			.replace(/\.\d{3}Z$/, "Z")
-			.replace(/[:]/g, "-");
-		// Cap base name to 100 chars to prevent filesystem path length issues
-		const cappedBase = base.slice(0, 100);
-		const sourcePart = source ? ` - ${source}` : "";
-		const suffix = ` (YAOS conflict${sourcePart} from ${device} ${stamp})`;
-		// Guard total filename length: suffix + ext + base + margin for
-		// counter suffix (" 99") ≈ suffix.length + ext.length + 4.
-		// Most filesystems cap at 255 bytes per component.
-		const maxBase = Math.max(20, 255 - suffix.length - ext.length - 4);
-		const finalBase = cappedBase.length > maxBase
-			? cappedBase.slice(0, maxBase)
-			: cappedBase;
-		return `${dir}${finalBase}${suffix}${ext}`;
 	}
 
 	private async updateDiskIndexForPath(path: string, settledContent?: string): Promise<void> {

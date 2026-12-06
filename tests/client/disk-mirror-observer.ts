@@ -33,8 +33,9 @@
  */
 
 import * as Y from "yjs";
-import { type App, TFile } from "obsidian";
+import { type App, type TAbstractFile, TFile } from "obsidian";
 import { DiskMirror } from "../../src/sync/diskMirror";
+import { isMarkdownConflictArtifactPath } from "../../src/sync/markdownConflictArtifact";
 import type { EditorBindingManager } from "../../src/sync/editorBinding";
 import type { VaultSync } from "../../src/sync/vaultSync";
 import { partialOf } from "../mocks/productFixture.ts";
@@ -278,31 +279,74 @@ s.section("Excluded Markdown stays outside the remote disk pipeline");
 }
 s.section("Remote rename across the receiver's exclusion boundary");
 for (const locallyModified of [false, true]) {
-	const file = new TFile();
-	let trashed = false;
-	let diskContent = locallyModified ? "unsynced edit" : "synced note";
+	const files = new Map<string, TAbstractFile>([[FILE_PATH, new TFile()]]);
+	const contents = new Map([[FILE_PATH, locallyModified ? "unsynced edit" : "synced note"]]);
+	let blockArchive = false;
 	const excludedPath = "private/note.md";
 	const { doc, ytext, mirror } = makeHarness((path) => path !== excludedPath, partialOf<App>({
 		vault: {
 			getAbstractFileByPath: (path) => {
-				if (path !== FILE_PATH) throw new Error("Excluded path reached the vault");
-				return file;
+				if (path === excludedPath) throw new Error("Excluded path reached the vault");
+				return files.get(path) ?? null;
 			},
-			read: async () => diskContent,
-			modify: async (_file, content) => { diskContent = content; },
+			read: async () => contents.get(FILE_PATH) ?? "",
+			rename: async (file, target) => {
+				if (blockArchive) throw new Error("Conflict file cannot be moved");
+				files.delete(FILE_PATH);
+				files.set(target, file);
+				contents.set(target, contents.get(FILE_PATH) ?? "");
+				contents.delete(FILE_PATH);
+			},
+			create: async (path, content) => {
+				const newFile = new TFile();
+				files.set(path, newFile);
+				contents.set(path, content);
+				return newFile;
+			},
+			modify: async (_file, content) => { contents.set(FILE_PATH, content); },
+			createFolder: async () => { throw new Error("Fixture folder should already exist"); },
 		},
-		fileManager: { trashFile: async () => { trashed = true; } },
+		fileManager: {
+			trashFile: async () => {
+				files.delete(FILE_PATH);
+				contents.delete(FILE_PATH);
+			},
+		},
 	}));
+	files.set("notes", new TFile());
 	ytext.insert(0, "synced note");
 	await mirror["handleRemoteRename"](FILE_PATH, excludedPath, FILE_ID);
-	s.check(trashed === !locallyModified, "only an unchanged replica is trashed");
+	s.check(files.has(FILE_PATH) === locallyModified, "only an unchanged replica is trashed");
 	s.check(mirror.isPreservedUnresolved(FILE_PATH) === locallyModified, "local changes stay on disk without automatic re-import");
+	if (locallyModified) {
+		await mirror["handleRemoteDelete"](FILE_PATH, { baselineText: "synced note" });
+		s.check(mirror.hasPreservedMove(FILE_PATH), "a shared tombstone leaves the preserved copy local");
+		await mirror["handleRemoteRename"](FILE_PATH, "notes/renamed.md", FILE_ID);
+		s.check(contents.get(FILE_PATH) === "unsynced edit", "a shared rename leaves the preserved copy at its own path");
+		clearTimers(mirror);
+		blockArchive = true;
+		const archived = await mirror.archivePreservedMove(FILE_PATH).then(() => true, () => false);
+		s.check(!archived && mirror.hasPreservedMove(FILE_PATH), "a failed snapshot preflight retains the local copy and its marker");
+		s.check(contents.get(FILE_PATH) === "unsynced edit", "a failed archive leaves the original bytes intact");
+		blockArchive = false;
+	}
 	await mirror["handleRemoteRename"](excludedPath, FILE_PATH, FILE_ID);
 	s.check(debounceTimerCount(mirror) === 1, "move into an allowed folder queues the destination");
+	await mirror.flushWrite(FILE_PATH, true);
+	s.check(contents.get(FILE_PATH) === "synced note", "the returning shared note is written at its path");
 	if (locallyModified) {
+		const artifact = Array.from(contents.keys()).find(isMarkdownConflictArtifactPath);
+		s.check(!!artifact && contents.get(artifact) === "unsynced edit", "the unsynced edit is moved to a local-only conflict note");
+		s.check(!mirror.hasPreservedMove(FILE_PATH), "the replacement shared note is no longer guarded by the old marker");
+		ytext.insert(ytext.length, " updated");
 		await mirror.flushWrite(FILE_PATH, true);
-		s.check(diskContent === "unsynced edit", "a returning note cannot overwrite the preserved local copy");
-		s.check(mirror.hasPreservedMove(FILE_PATH), "the preserved copy remains protected after the return");
+		s.check(contents.get(FILE_PATH) === "synced note updated", "later updates reach the replacement shared note");
+		mirror.recordPreservedUnresolved(FILE_PATH, "remote-move-local-copy");
+		files.delete(FILE_PATH);
+		contents.delete(FILE_PATH);
+		s.check(mirror.releasePreservedMove(FILE_PATH), "a local removal releases the marker and queues the shared note");
+		await mirror.flushWrite(FILE_PATH, true);
+		s.check(contents.get(FILE_PATH) === "synced note updated", "the shared note is recreated after the local-only copy is gone");
 	}
 	clearTimers(mirror);
 	doc.destroy();

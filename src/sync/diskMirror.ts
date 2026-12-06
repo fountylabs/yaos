@@ -1,4 +1,4 @@
-import { type App, arrayBufferToHex, MarkdownView, TFile, normalizePath } from "obsidian";
+import { type App, arrayBufferToHex, MarkdownView, Notice, TFile, normalizePath } from "obsidian";
 import * as Y from "yjs";
 import type { VaultSync } from "./vaultSync";
 import type { EditorBindingManager } from "./editorBinding";
@@ -13,7 +13,7 @@ import {
 import { isLocalOrigin } from "./origins";
 import { contentBaselineHash } from "./diskIndex";
 import { isRemotePathAllowed } from "./exclude";
-import { isMarkdownConflictArtifactPath } from "./markdownConflictArtifact";
+import { isMarkdownConflictArtifactPath, markdownConflictArtifactPath } from "./markdownConflictArtifact";
 import { PreservedUnresolvedRegistry, type PreservedUnresolvedEntry, type PreservedUnresolvedReason } from "./preservedUnresolved";
 export { isLocalOrigin };
 
@@ -551,9 +551,15 @@ export class DiskMirror {
 		const normalized = normalizePath(path);
 
 		try {
+			if (this.hasPreservedMove(normalized)) {
+				await this.movePreservedCopyAside(normalized);
+				if (this.vaultSync.getTextForPath(normalized) !== ytext || ytext.toJSON() !== content) {
+					this.scheduleWrite(normalized);
+					return;
+				}
+			}
 			const existing = this.app.vault.getAbstractFileByPath(normalized);
 			if (existing instanceof TFile) {
-				if (this.hasPreservedMove(normalized)) return;
 				const currentContent = await this.app.vault.read(existing);
 				if (currentContent === content) {
 					this.log(`flushWrite: "${path}" unchanged, skipping`);
@@ -654,6 +660,16 @@ export class DiskMirror {
 	): Promise<void> {
 		if (!this.canMaterialize(path)) return;
 		const normalized = normalizePath(path);
+		await this.runPathWriteLocked(normalized, () =>
+			this.handleRemoteDeleteUnlocked(path, normalized, options));
+	}
+
+	private async handleRemoteDeleteUnlocked(
+		path: string,
+		normalized: string,
+		options: { baselineText?: string | null; movedOutsideSync?: boolean },
+	): Promise<void> {
+		if (!this.canMaterialize(normalized)) return;
 		const wasOpen = this.openPaths.has(normalized);
 		const wasObserved = this.textObservers.has(normalized);
 		const wasSuppressed = this.isSuppressed(normalized);
@@ -677,6 +693,8 @@ export class DiskMirror {
 			data: { wasOpen, hasBaselineText: options.baselineText !== null && options.baselineText !== undefined },
 		});
 		const file = this.app.vault.getAbstractFileByPath(normalized);
+		// The disk copy belongs to an earlier move and is independent of this tombstone.
+		if (this.hasPreservedMove(normalized)) return;
 		if (file instanceof TFile) {
 				if (options.movedOutsideSync) {
 					this.recordPreservedUnresolved(normalized, "remote-move-local-copy");
@@ -884,7 +902,7 @@ export class DiskMirror {
 	}
 
 	private async handleRemoteRename(oldPath: string, newPath: string, fileId: string): Promise<void> {
-		if (!this.canMaterialize(oldPath)) {
+		if (!this.canMaterialize(oldPath) || this.hasPreservedMove(oldPath)) {
 			this.scheduleWrite(newPath);
 			return;
 		}
@@ -1016,6 +1034,47 @@ export class DiskMirror {
 
 	hasPreservedMove(path: string): boolean {
 		return this.preservedUnresolved.get(path)?.reason === "remote-move-local-copy";
+	}
+
+	releasePreservedMove(path: string): boolean {
+		if (!this.hasPreservedMove(path)) return false;
+		this.clearPreservedUnresolved(path);
+		this.scheduleWrite(path);
+		return true;
+	}
+
+	async archivePreservedMove(path: string): Promise<void> {
+		if (!this.canMaterialize(path)) return;
+		const normalized = normalizePath(path);
+		await this.runPathWriteLocked(normalized, () => this.movePreservedCopyAside(normalized));
+	}
+
+	private async movePreservedCopyAside(path: string): Promise<void> {
+		if (!this.hasPreservedMove(path)) return;
+		const file = this.app.vault.getAbstractFileByPath(path);
+		if (file instanceof TFile) {
+			const base = markdownConflictArtifactPath(path, this.getDeviceName(), "disk");
+			let target = base;
+			for (let copy = 2; this.app.vault.getAbstractFileByPath(target); copy++) {
+				if (copy > 100) throw new Error("No available YAOS conflict filename");
+				target = `${base.slice(0, -3)} ${copy}.md`;
+			}
+			this.editorBindings.unbindByPath(path);
+			this.unobserveText(path);
+			this.openPaths.delete(path);
+			target = normalizePath(target);
+			this._pendingRemoteRenameNewPaths.add(target);
+			try {
+				// Vault.rename preserves the exact file and leaves links pointing to the shared path.
+				await this.app.vault.rename(file, target);
+			} catch (err) {
+				this._pendingRemoteRenameNewPaths.delete(target);
+				throw err;
+			}
+			this.trace?.("disk", "remote-move-copy-archived", { path, conflictPath: target });
+			new Notice(`YAOS: Local edits preserved in "${target.split("/").pop()}".`);
+		}
+		this.clearPreservedUnresolved(path);
 	}
 
 	/**

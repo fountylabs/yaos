@@ -1301,8 +1301,10 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 		// Blob renames still go through the batch (blob exclusion is separate).
 		this.registerEvent(
 			this.app.vault.on("rename", (file, oldPath) => {
-				if (!this.reconciliationController.isReconciled) return;
 				if (!(file instanceof TFile)) return;
+				const diskMirror = this.diskMirror;
+				const isRemoteRename = diskMirror?.consumeRemoteRename(file.path) ?? false;
+				if (!this.reconciliationController.isReconciled) return;
 
 				// Classify both paths using canonical path identity.
 				const configDir = this.getRuntimeConfig().vaultConfigDir;
@@ -1313,10 +1315,6 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				if (oldCategory.kind === "excluded" && newCategory.kind === "excluded") return;
 
 				const renameOpId = this.newOpId();
-				// DiskMirror marks a passive receiver's filesystem rename so it is
-				// observed and traced without re-enqueuing an already-applied CRDT rename.
-				const isRemoteRename = this.diskMirror?.consumeRemoteRename(file.path) ?? false;
-
 				// Emit trace events for lineage via TraceSink (both sides).
 				if (oldCategory.kind === "markdown" || newCategory.kind === "markdown") {
 					this.traceSink.recordPath({
@@ -1348,7 +1346,14 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 				}
 
 				// Plan the action using the category-aware planner.
-				const action = planCategoryRenameAction({ oldCategory, newCategory });
+				let sourceCategory = oldCategory;
+				if (oldCategory.path.canonicalKey !== newCategory.path.canonicalKey
+					&& diskMirror?.releasePreservedMove(oldPath)) {
+					this.reconciliationController.dropDirtyPath(oldPath);
+					this.editorWorkspace?.onMarkdownDeleted(oldPath);
+					sourceCategory = { kind: "excluded", path: oldCategory.path, reason: "preserved-local-copy" };
+				}
+				const action = planCategoryRenameAction({ oldCategory: sourceCategory, newCategory });
 
 				// Execute the planned action.
 				// All paths in actions are displayPath (original runtime paths).
@@ -1475,7 +1480,10 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 						path: file.path,
 					});
 					this.editorWorkspace?.onMarkdownDeleted(file.path);
-					this.diskMirror?.clearPreservedUnresolved(file.path);
+					if (this.diskMirror?.releasePreservedMove(file.path)) {
+						this.reconciliationController.dropDirtyPath(file.path);
+						return;
+					}
 
 					this.vaultSync?.handleDelete(
 						file.path,
