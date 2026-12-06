@@ -1107,14 +1107,6 @@ export class VaultSyncServer extends YServer<Env> {
 				if (result.status === "created") await this.ctx.storage.put("snapshot:daily-created", result.index?.day ?? day);
 				return json(result);
 			}
-			// Store a bounded hourly ledger. The room-wide one-minute cooldown
-			// bounds the number of entries even if every request has a new identity.
-			const hour = Math.floor(now / 3_600_000);
-			const subjectKey = await sha256Hex(new TextEncoder().encode(body?.subject ?? "legacy"));
-			const storedQuota = await this.ctx.storage.get<{ hour: number; counts: Record<string, number> }>("snapshot:manual-quota");
-			const quota = storedQuota?.hour === hour ? storedQuota : { hour, counts: {} };
-			const used = quota.counts[subjectKey] ?? 0;
-			if (used >= 4) return json({ error: "snapshot_rate_limited" }, 429);
 			await this.ctx.storage.put(cooldownKey, now + 60_000);
 			await this.ensureDocumentLoaded();
 			const vaultId = this.getRoomId();
@@ -1126,12 +1118,20 @@ export class VaultSyncServer extends YServer<Env> {
 					snapshotIdenticalToLatest: true, semanticUnchanged: true,
 				});
 			}
-			quota.counts[subjectKey] = used + 1;
-			await this.ctx.storage.put("snapshot:manual-quota", quota);
+			// The room cooldown bounds this ledger even with a different
+			// subject on every request. Reuse and failed writes spend no slots.
+			const hour = Math.floor(now / 3_600_000);
+			const subjectKey = await sha256Hex(new TextEncoder().encode(body?.subject ?? "legacy"));
+			const storedQuota = await this.ctx.storage.get<{ hour: number; counts: Record<string, number> }>("snapshot:manual-quota");
+			const quota = storedQuota?.hour === hour ? storedQuota : { hour, counts: {} };
+			const used = quota.counts[subjectKey] ?? 0;
+			if (used >= 4) return json({ error: "snapshot_rate_limited" }, 429);
 			const index = await createSnapshot(this.document, vaultId, bucket, {
 				triggeredBy: body?.device, reason: "manual", pinned: true,
 				prepared,
 			});
+			quota.counts[subjectKey] = used + 1;
+			await this.ctx.storage.put("snapshot:manual-quota", quota);
 			const identical = !!previous?.fullUpdateHash && previous.fullUpdateHash === index.fullUpdateHash;
 			return json({
 				status: "created", snapshotId: index.snapshotId, index,
