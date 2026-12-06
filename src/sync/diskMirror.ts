@@ -530,7 +530,7 @@ export class DiskMirror {
 		const maxBytes = this.getMaxFileBytes();
 		if (ytext.length > maxBytes) return;
 		const content = ytext.toJSON();
-		if (new TextEncoder().encode(content).byteLength > maxBytes) return;
+		if (!this.fitsMarkdownLimit(content)) return;
 
 		if (!force && this.openPaths.has(path)) {
 			if (
@@ -551,17 +551,11 @@ export class DiskMirror {
 		const normalized = normalizePath(path);
 
 		try {
-			if (this.hasPreservedMove(normalized)) {
-				await this.movePreservedCopyAside(normalized);
-				if (this.vaultSync.getTextForPath(normalized) !== ytext || ytext.toJSON() !== content) {
-					this.scheduleWrite(normalized);
-					return;
-				}
-			}
 			const existing = this.app.vault.getAbstractFileByPath(normalized);
 			if (existing instanceof TFile) {
 				const currentContent = await this.app.vault.read(existing);
 				if (currentContent === content) {
+					if (this.hasPreservedMove(normalized)) this.clearPreservedUnresolved(normalized);
 					this.log(`flushWrite: "${path}" unchanged, skipping`);
 					return;
 				}
@@ -569,8 +563,21 @@ export class DiskMirror {
 					return;
 				}
 
-				await this.suppressWrite(path, content);
-				await this.app.vault.modify(existing, content);
+				if (this.hasPreservedMove(normalized)) {
+					await this.copyPreservedMove(existing, normalized);
+					await this.suppressWrite(path, content);
+					await this.app.vault.process(existing, (latestContent) => {
+						if (latestContent !== currentContent || this.app.vault.getAbstractFileByPath(normalized) !== existing ||
+							this.vaultSync.getTextForPath(normalized) !== ytext || ytext.toJSON() !== content) {
+							throw new Error("Note changed while its local copy was being preserved");
+						}
+						return content;
+					});
+					this.clearPreservedUnresolved(normalized);
+				} else {
+					await this.suppressWrite(path, content);
+					await this.app.vault.modify(existing, content);
+				}
 				this.log(`flushWrite: updated "${path}" (${content.length} chars)`);
 				this.lastDiskWriteOkAt.set(normalized, Date.now());
 				this._onDiskWriteCallback?.(normalized, await contentBaselineHash(content));
@@ -598,6 +605,7 @@ export class DiskMirror {
 					}
 				}
 				await this.app.vault.create(normalized, content);
+				if (this.hasPreservedMove(normalized)) this.clearPreservedUnresolved(normalized);
 				this.log(
 					`flushWrite: created "${path}" on disk (${content.length} chars)`,
 				);
@@ -1043,38 +1051,29 @@ export class DiskMirror {
 		return true;
 	}
 
-	async archivePreservedMove(path: string): Promise<void> {
-		if (!this.canMaterialize(path)) return;
+	async canRestorePreservedMove(path: string, content: string): Promise<boolean> {
+		if (!this.canMaterialize(path) || !this.fitsMarkdownLimit(content)) return false;
 		const normalized = normalizePath(path);
-		await this.runPathWriteLocked(normalized, () => this.movePreservedCopyAside(normalized));
+		const existing = this.app.vault.getAbstractFileByPath(normalized);
+		const currentContent = existing instanceof TFile ? await this.app.vault.read(existing) : null;
+		return currentContent === content || !this.shouldBlockFrontmatterWrite(normalized, currentContent, content);
 	}
 
-	private async movePreservedCopyAside(path: string): Promise<void> {
-		if (!this.hasPreservedMove(path)) return;
-		const file = this.app.vault.getAbstractFileByPath(path);
-		if (file instanceof TFile) {
-			const base = markdownConflictArtifactPath(path, this.getDeviceName(), "disk");
-			let target = base;
-			for (let copy = 2; this.app.vault.getAbstractFileByPath(target); copy++) {
-				if (copy > 100) throw new Error("No available YAOS conflict filename");
-				target = `${base.slice(0, -3)} ${copy}.md`;
-			}
-			this.editorBindings.unbindByPath(path);
-			this.unobserveText(path);
-			this.openPaths.delete(path);
-			target = normalizePath(target);
-			this._pendingRemoteRenameNewPaths.add(target);
-			try {
-				// Vault.rename preserves the exact file and leaves links pointing to the shared path.
-				await this.app.vault.rename(file, target);
-			} catch (err) {
-				this._pendingRemoteRenameNewPaths.delete(target);
-				throw err;
-			}
-			this.trace?.("disk", "remote-move-copy-archived", { path, conflictPath: target });
-			new Notice(`YAOS: Local edits preserved in "${target.split("/").pop()}".`);
+	private fitsMarkdownLimit(content: string): boolean {
+		const maxBytes = this.getMaxFileBytes();
+		return content.length <= maxBytes && new TextEncoder().encode(content).byteLength <= maxBytes;
+	}
+
+	private async copyPreservedMove(file: TFile, path: string): Promise<void> {
+		const base = normalizePath(markdownConflictArtifactPath(path, this.getDeviceName(), "disk"));
+		let target = base;
+		for (let copy = 2; this.app.vault.getAbstractFileByPath(target); copy++) {
+			if (copy > 100) throw new Error("No available YAOS conflict filename");
+			target = `${base.slice(0, -3)} ${copy}.md`;
 		}
-		this.clearPreservedUnresolved(path);
+		await this.app.vault.copy(file, target);
+		this.trace?.("disk", "remote-move-copy-archived", { path, conflictPath: target });
+		new Notice(`YAOS: Local edits preserved in "${target.split("/").pop()}".`);
 	}
 
 	/**
