@@ -10,6 +10,8 @@ The reviewed base was `154e87dd3252de759525957863cbbdbcb5352e02`. The integrated
 
 The plugin and Worker typechecks, production build and guards, both Wrangler dry runs, and server package update/revert smoke passed. The Worker dry runs used Wrangler 4.69.0. Hosted Access responses, effective token/grant lifetimes, Windows/Android callback routing and the production storage migration still require live evidence.
 
+Run `npm run test:integration:access` from the repository root after installing the root and server dependencies. The suite runs the Access-mode Worker under Wrangler 4.69.0 with two production HTTP provider instances, isolated local SQLite and R2, and a fixture Access issuer. It checks the separate credentials and Worker CORS, commits an edit and a deletion with an unchanged Yjs state vector, and verifies that the room identity and state survive a new Worker epoch. It also checks simulated mobile suspend and resume, an authenticated attachment round trip, and snapshot creation and download. The fixture supplies the public key used by the Worker's normal assertion verification. Hosted Access policy, provider CORS and native Obsidian lifecycle still require separate evidence.
+
 ## Live procedure
 
 1. Use the isolated deployment in the [operations guide](access-operations.md). Record the source SHA, Worker version, app AUD hash, Windows and Android versions, Obsidian versions and plugin build. Use a dedicated test vault, an allowed owner account, an allowed non-owner account and a denied test identity. Keep vault contents and authentication values out of the report.
