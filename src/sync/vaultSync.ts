@@ -307,6 +307,7 @@ export class VaultSync {
 			onFlightPathEvent?: (event: ProductFlightPathEventInput) => void;
 			accessRequest?: (path: string, init: RequestInit) => Promise<Response>;
 			accessSlots?: Set<"pull" | "push">;
+			hasAccessSession?: () => boolean;
 			showPresence?: () => boolean;
 			localQaLegacyTransport?: boolean;
 			/**
@@ -459,6 +460,7 @@ export class VaultSync {
 			exchangePath: `/vault/${encodeURIComponent(roomId)}/sync/exchange`,
 			slots: options?.accessSlots ?? new Set(),
 			mobile: Platform.isMobile,
+			hasSession: options?.hasAccessSession ?? (() => false),
 			showPresence: options?.showPresence ?? (() => settings.showRemoteCursors),
 			readRoomIdentity: () => window.localStorage.getItem(roomStorageKey()),
 			writeRoomIdentity: (identity) => window.localStorage.setItem(roomStorageKey(), identity),
@@ -482,7 +484,7 @@ export class VaultSync {
 		this.provider.on("status", (event: { status: string }) => {
 			this.log(
 				`Provider status=${event.status} ` +
-				`(wsconnected=${this.provider.wsconnected}, synced=${this.provider.synced})`,
+				`(connected=${this.connected}, synced=${this.provider.synced})`,
 			);
 			if (event.status === "connected") {
 				this._connectionGeneration++;
@@ -583,6 +585,7 @@ export class VaultSync {
 	waitForProviderSync(): Promise<boolean> {
 		if (this._providerSynced) return Promise.resolve(true);
 		if (this._fatalAuthError) return Promise.resolve(false);
+		if (this.provider instanceof AccessSyncProvider && !this.provider.canSync) return Promise.resolve(false);
 
 		return new Promise((resolve) => {
 			let settled = false;
@@ -1893,7 +1896,15 @@ export class VaultSync {
 	}
 
 	get connected(): boolean {
-		return this.provider.wsconnected;
+		return this.provider instanceof AccessSyncProvider ? this.provider.connected : this.provider.wsconnected;
+	}
+
+	get connecting(): boolean {
+		return this.provider instanceof AccessSyncProvider ? this.provider.connecting : this.provider.wsconnecting;
+	}
+
+	get usesAccessTransport(): boolean {
+		return this.provider instanceof AccessSyncProvider;
 	}
 
 	get connectionGeneration(): number {

@@ -28,6 +28,7 @@ interface ProviderOptions {
 	readRoomIdentity: () => string | null;
 	writeRoomIdentity: (identity: string) => void;
 	mobile: boolean;
+	hasSession: () => boolean;
 	showPresence: () => boolean;
 	onReceipt: (ack: UploadAck, latestLocalRevision: number) => void;
 	onError: (code: string) => void;
@@ -107,8 +108,9 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 	}
 
 	get synced(): boolean { return this.acknowledgedBoot; }
-	get wsconnected(): boolean { return this.status === "connected"; }
-	get wsconnecting(): boolean { return this.status === "connecting"; }
+	get connected(): boolean { return this.status === "connected"; }
+	get connecting(): boolean { return this.status === "connecting"; }
+	get canSync(): boolean { return this.canRun(); }
 
 	startAfterLocalInitialization(): void {
 		if (this.destroyed || this.ready) return;
@@ -197,7 +199,8 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 	}
 
 	private canRun(): boolean {
-		return this.wanted && this.ready && this.pagePresent && !this.destroyed && !this.blocked && navigator.onLine
+		return this.wanted && this.ready && this.pagePresent && !this.destroyed && !this.blocked &&
+			this.options.hasSession() && navigator.onLine
 			&& (!this.options.mobile || !document.hidden);
 	}
 

@@ -86,7 +86,7 @@ s.test("an open read does not block uploads; older receipts preserve newer local
 	let releaseFirst: (() => void) | undefined;
 	let releaseSecond: (() => void) | undefined;
 	const provider = new AccessSyncProvider(doc, {
-		exchangePath: "/vault/v/sync/exchange", slots, mobile: false, showPresence: () => false,
+		exchangePath: "/vault/v/sync/exchange", slots, mobile: false, showPresence: () => false, hasSession: () => true,
 		readRoomIdentity: () => room, writeRoomIdentity: (value) => { room = value; },
 		onError: () => { throw new Error("Unexpected transport error"); },
 		onReceipt: (ack, revision) => tracker.recordBatchReceipt(ack.batchId, ack.localRevisionThrough, revision),
@@ -134,7 +134,7 @@ s.test("deletion-only upload replays its immutable batch after a lost response",
 	const postBootUploads: NonNullable<ExchangeRequest["upload"]>[] = [];
 	const errors: string[] = [];
 	const provider = new AccessSyncProvider(doc, {
-		exchangePath: "/vault/v/sync/exchange", slots, mobile: false, showPresence: () => false,
+		exchangePath: "/vault/v/sync/exchange", slots, mobile: false, showPresence: () => false, hasSession: () => true,
 		readRoomIdentity: () => null, writeRoomIdentity: () => undefined,
 		onError: (code) => errors.push(code), onReceipt: () => undefined,
 		request: async (path, init) => {
@@ -181,7 +181,7 @@ s.test("epoch changes fence late uploads and re-bootstrap with the same immutabl
 	let epoch = "epoch-A";
 	let bootstraps = 0;
 	const provider = new AccessSyncProvider(doc, {
-		exchangePath: "/vault/v/sync/exchange", slots, mobile: false, showPresence: () => false,
+		exchangePath: "/vault/v/sync/exchange", slots, mobile: false, showPresence: () => false, hasSession: () => true,
 		readRoomIdentity: () => "room-identity", writeRoomIdentity: () => undefined,
 		onError: (code) => errors.push(code), onReceipt: (ack) => receipts.push(ack),
 		request: async (path, init) => {
