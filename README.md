@@ -37,9 +37,9 @@ If you want the official, fully managed experience, pay for Obsidian Sync and su
 
 ### Sync a separate vault on the same server
 
-In an already connected vault, open **YAOS settings → Sync status → Set up a separate vault**. This generates a fresh vault ID and displays a QR code and setup links without changing the current vault.
+Ask the server operator for a separate room ID in `YAOS_VAULT_IDS`. In an already connected vault, open **YAOS settings → Sync status → Set up a separate vault** and enter that ID to generate a QR code and setup links.
 
-Create or open the new local vault in Obsidian, install YAOS there, and use the generated setup link with that vault active. Save the link to connect additional devices to that same vault; opening **Set up a separate vault** again generates another independent vault ID. Use **Pair another device** instead when you want to sync the current vault on another device.
+Open an unconfigured vault in Obsidian, install YAOS Access, and use the setup link with that vault active. Use the same room ID to connect additional devices to that vault. To pair the current vault with another device, choose **Pair another device**.
 
 Treat setup links and QR codes like passwords. Vaults have separate sync data and share the server token. Use a separate deployment and Access policy when you need a separate authorization boundary.
 
