@@ -685,6 +685,12 @@ export class VaultSync {
 		}).catch(() => this.log("Access sync is waiting for local persistence"));
 	}
 
+	async waitForResetDelivery(): Promise<boolean> {
+		if (this.provider instanceof AccessSyncProvider) return await this.provider.waitForCurrentRevision(60_000);
+		await new Promise((resolve) => window.setTimeout(resolve, 500));
+		return true;
+	}
+
 	/**
 	 * Register a callback for when the provider syncs AFTER the initial
 	 * startup sequence. Fires on both late first-sync and reconnections.

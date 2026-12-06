@@ -155,10 +155,14 @@ s.test("an open read does not block uploads; older receipts preserve newer local
 		await until(() => Boolean(releaseFirst));
 		s.check(slots.has("pull") && slots.has("push"), "read and write are actually outstanding together");
 		doc.getText("note").insert(5, " second");
+		let secondDelivered = false;
+		const delivery = provider.waitForCurrentRevision(6000).then((value) => { secondDelivered = value; return value; });
 		releaseFirst?.();
 		await until(() => Boolean(releaseSecond));
 		s.check(tracker.hasUnconfirmedCandidate, "first receipt cannot confirm the second edit");
+		s.check(!secondDelivered, "the first receipt cannot complete a reset delivery wait for the newer edit");
 		releaseSecond?.();
+		s.check(await delivery, "the reset delivery wait completes when the requested edit is durable");
 		await until(() => tracker.serverAppliedLocalState === true);
 		s.check(remote.getText("note").toString() === "first second", "second durable upload contains the newer edit");
 	} finally {

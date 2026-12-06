@@ -1680,18 +1680,28 @@ export default class VaultCrdtSyncPlugin extends Plugin {
 			`clear the local cache, then re-seed everything from your current disk files. ` +
 			`Other connected devices will also see the reset. This cannot be undone. Continue?`,
 			async () => {
+				const sync = this.vaultSync;
+				if (!sync || (sync.usesAccessTransport && !sync.connected)) {
+					new Notice("Connect to the sync server before resetting the vault.");
+					return;
+				}
 				this.log("Nuclear reset: starting");
 				new Notice("Nuclear reset in progress...");
 
 				// Clear CRDT maps before teardown so deletions propagate while connected.
-				const counts = this.vaultSync!.clearAllMaps();
+				const counts = sync.clearAllMaps();
 				this.log(
 					`Nuclear reset: cleared ${counts.pathCount} paths, ` +
 					`${counts.idCount} texts, ${counts.metaCount} meta, ` +
 					`${counts.blobCount} blob paths`,
 				);
 
-				await new Promise((r) => window.setTimeout(r, 500));
+				const delivered = await sync.waitForResetDelivery();
+				if (this.vaultSync !== sync || this.teardownLifecycle.isClosing) return;
+				if (!delivered) {
+					new Notice("The server has not confirmed the reset. The local cache and pending changes have been kept.");
+					return;
+				}
 
 				const vaultId = this.settings.vaultId;
 				try {

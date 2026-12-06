@@ -11,7 +11,11 @@ import { SCHEMA_VERSION } from "./schema";
 
 type Slot = "pull" | "push";
 type Status = "connected" | "connecting" | "disconnected";
-type Events = { status: (event: { status: Status }) => void; sync: (synced: boolean) => void };
+type Events = {
+	status: (event: { status: Status }) => void;
+	sync: (synced: boolean) => void;
+	receipt: (through: number) => void;
+};
 type Upload = NonNullable<ExchangeRequest["upload"]>;
 type Delta = Extract<ExchangeResponse, { outcome: "delta" }>;
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -111,6 +115,25 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 	get connected(): boolean { return this.status === "connected"; }
 	get connecting(): boolean { return this.status === "connecting"; }
 	get canSync(): boolean { return this.canRun(); }
+
+	/** Wait for a correlated receipt that includes all edits made before this call. */
+	waitForCurrentRevision(timeoutMs: number): Promise<boolean> {
+		const target = this.localRevision;
+		if (this.confirmedRevision >= target) return Promise.resolve(true);
+		if (!this.canRun()) return Promise.resolve(false);
+		return new Promise((resolve) => {
+			const finish = (confirmed: boolean) => {
+				window.clearTimeout(timeout);
+				this.off("receipt", onReceipt);
+				resolve(confirmed);
+			};
+			const onReceipt = (through: number) => {
+				if (through >= target) finish(true);
+			};
+			const timeout = window.setTimeout(() => finish(false), timeoutMs);
+			this.on("receipt", onReceipt);
+		});
+	}
 
 	startAfterLocalInitialization(): void {
 		if (this.destroyed || this.ready) return;
@@ -406,6 +429,7 @@ export class AccessSyncProvider extends ObservableV2<Events> {
 			this.confirmedRevision = upload.localRevisionThrough;
 			this.batch = null;
 			this.options.onReceipt(ack, this.localRevision);
+			this.emit("receipt", [this.confirmedRevision]);
 		}
 	}
 }
