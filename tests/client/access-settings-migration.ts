@@ -21,12 +21,22 @@ s.test("import preserves the original room and known local recovery state", () =
 });
 
 s.test("import rejects incompatible source profiles", () => {
-	for (const host of ["", "http://sync.example.com", "https://sync.example.com/path", "https://user@sync.example.com"]) {
+	for (const host of ["", "ftp://sync.example.com", "https://sync.example.com/path", "https://user@sync.example.com"]) {
 		let rejected = false;
 		try { importLegacyYaosSettings({ host, token: "fixture-yaos-token", vaultId: "original_vault" }); }
 		catch { rejected = true; }
-		s.check(rejected, "invalid HTTPS scope is rejected");
+		s.check(rejected, "invalid origin is rejected");
 	}
+});
+
+s.test("an HTTP profile retains recovery data while requiring a new Access sign-in", () => {
+	const queue = { uploads: ["pending.pdf"] };
+	const imported = importLegacyYaosSettings({
+		host: "http://sync.example.com/", token: "fixture-yaos-token", vaultId: "original_vault",
+		_blobQueue: queue, accessIssuer: "https://untrusted.example.com", accessClientId: "stale-client",
+	});
+	s.check(imported.host === "https://sync.example.com" && imported._blobQueue === queue, "HTTPS candidate and original queue are preserved");
+	s.check(!imported.accessIssuer && !imported.accessClientId, "Access endpoints must be configured independently");
 });
 
 await s.done();

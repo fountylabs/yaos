@@ -16,12 +16,16 @@ export function importLegacyYaosSettings(value: unknown): VaultSyncSettings & Re
 	const { settings } = readVaultSyncSettings(saved);
 	let origin: URL;
 	try { origin = new URL(settings.host); }
-	catch { throw new Error("Configure a canonical HTTPS sync hostname before importing."); }
-	if (origin.protocol !== "https:" || origin.username || origin.password ||
+	catch { throw new Error("The original profile has no valid sync host."); }
+	if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password ||
 		origin.pathname !== "/" || origin.search || origin.hash || !settings.token.trim() ||
 		!/^[A-Za-z0-9_-]{1,128}$/.test(settings.vaultId)) {
-		throw new Error("Import requires a canonical HTTPS hostname and the original YAOS token and vault ID.");
+		throw new Error("Import requires a sync origin and the original YAOS token and vault ID.");
 	}
+	origin.protocol = "https:";
+	settings.host = origin.origin;
+	settings.accessIssuer = "";
+	settings.accessClientId = "";
 	settings.updateRepoUrl = "";
 	settings.updateRepoBranch = "main";
 	settings.qaDebugMode = false;
