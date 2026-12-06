@@ -48,7 +48,9 @@ async function digest(value: string): Promise<Uint8Array> {
 
 async function storageKey(id: string): Promise<string> {
 	const bytes = await digest(id);
-	return `yaos-access-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+	// SecretStorage limits IDs to 64 lowercase alphanumeric or dash characters.
+	const hash = Array.from(bytes.subarray(0, 26), (byte) => byte.toString(16).padStart(2, "0")).join("");
+	return `yaos-access-${hash}`;
 }
 
 interface AccessAuthOptions {

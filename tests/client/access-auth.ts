@@ -67,7 +67,10 @@ function fixture(options?: { requireIssuer?: boolean; tokenEndpoint?: string }) 
 		const auth = new AccessAuth({
 			secrets: {
 				get: (key) => secrets.get(key) ?? null,
-				set: (key, value) => { secrets.set(key, value); },
+				set: (key, value) => {
+					assert.match(key, /^[a-z0-9-]{1,64}$/);
+					secrets.set(key, value);
+				},
 				remove: (key) => { secrets.delete(key); },
 			},
 			provider,
