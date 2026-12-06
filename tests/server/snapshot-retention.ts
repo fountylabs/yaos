@@ -27,12 +27,15 @@ import {
 	computeFullUpdateHash,
 	computeStructureHash,
 	computeStateVectorHash,
+	createSnapshot,
 	DEFAULT_RETENTION,
 	roughWeekKey,
+	snapshotPrefix,
 	type SnapshotIndex,
 	type RetentionPolicy,
 } from "../../server/src/snapshot";
 import { suite } from "../harness.ts";
+import { FakeR2Bucket } from "../mocks/workerEnv.ts";
 
 // -------------------------------------------------------------------
 // Test helpers
@@ -441,6 +444,31 @@ async function main(): Promise<void> {
 	await test14_roughWeekKeyAndListingExclusion();
 	await testMapDelete();
 	await testRetentionOnlyDaily();
+
+	s.section("Daily snapshots recover capacity through retention");
+	const vaultId = "test-vault";
+	const bucket = new FakeR2Bucket();
+	const old = makeSnapshot("expired", "2000-01-01T00:00:00Z");
+	const pinned = makeSnapshot("pinned", "2000-01-02T00:00:00Z", { reason: "manual", pinned: true });
+	const oldPrefix = snapshotPrefix(vaultId, old.day, old.snapshotId);
+	const pinnedPrefix = snapshotPrefix(vaultId, pinned.day, pinned.snapshotId);
+	for (const [index, prefix] of [[old, oldPrefix], [pinned, pinnedPrefix]] as const) {
+		await bucket.put(`${prefix}/index.json`, JSON.stringify(index));
+		await bucket.put(`${prefix}/crdt.bin.gz`, "fixture");
+	}
+	for (let i = 0; i < 507; i++) {
+		bucket.objects.set(`v1/${vaultId}/snapshots/fixture-${i}`, new Uint8Array());
+	}
+	const doc = new Y.Doc();
+	try {
+		const created = await createSnapshot(doc, vaultId, bucket, { reason: "daily" });
+		s.check(bucket.objects.has(`${snapshotPrefix(vaultId, created.day, created.snapshotId)}/crdt.bin.gz`), "daily payload is written after reclaiming capacity");
+		s.check(!bucket.objects.has(`${oldPrefix}/index.json`), "expired snapshot is pruned");
+		s.check(bucket.objects.has(`${pinnedPrefix}/index.json`), "pinned snapshot is retained");
+		s.check(bucket.objects.size <= 512, "snapshot inventory remains within quota");
+	} finally {
+		doc.destroy();
+	}
 }
 
 // A rejection from main() propagates as a top-level failure: node prints the

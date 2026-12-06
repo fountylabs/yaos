@@ -408,9 +408,14 @@ export async function createSnapshot(
 	};
 	const indexJson = JSON.stringify(index);
 	// Allow space for the payload, its index, and a replacement latest pointer.
-	if (!await fitsR2Budget(bucket, `v1/${vaultId}/snapshots/`, 3,
-		compressed.byteLength + 2 * new TextEncoder().encode(indexJson).byteLength, SNAPSHOT_BUDGET)) {
-		throw new SnapshotQuotaError();
+	const additionalBytes = compressed.byteLength + 2 * new TextEncoder().encode(indexJson).byteLength;
+	const fitsBudget = () => fitsR2Budget(bucket, `v1/${vaultId}/snapshots/`, 3, additionalBytes, SNAPSHOT_BUDGET);
+	if (!await fitsBudget()) {
+		if (reason !== "daily" || pinned) throw new SnapshotQuotaError();
+		// A full bucket can prevent daily backups from reaching post-write
+		// retention. Prune eligible snapshots and check the budget again.
+		const { pruned } = await applyRetention(vaultId, bucket);
+		if (pruned === 0 || !await fitsBudget()) throw new SnapshotQuotaError();
 	}
 
 	// Write payload and index first. Pointer MUST come after.
