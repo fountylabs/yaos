@@ -94,12 +94,17 @@ interface SqlStorageCursor<T> {
 interface DurableObjectStorageWithSql {
 	sql: SqlStorage;
 	transactionSync<T>(closure: () => T): T;
+	sync?(): Promise<void>;
 }
 
 /**
  * SqlDocStore provides Y.Doc persistence using native DO SQLite.
  */
 export class SqlDocStore {
+	async confirmCommit(): Promise<void> {
+		await this.storage.sync?.();
+	}
+
 	private initialized = false;
 
 	/**

@@ -101,15 +101,13 @@ s.section("Test 6: All vault routes require auth (pre-auth rejection)");
 	);
 
 	// The auth check must come before the debug/compact handlers
-	const vaultSection = indexSrc.substring(
-		indexSrc.indexOf("route.kind === \"vault\""),
-		indexSrc.indexOf("route.kind === \"vault\"") + 1000,
-	);
+	const vaultDispatch = indexSrc.indexOf('// route.kind === "vault"');
+	const vaultSection = indexSrc.substring(vaultDispatch, vaultDispatch + 1000);
 	const authCheckIdx = vaultSection.indexOf("rejectAndLogUnauthorizedVaultRequest");
 	const compactHandlerIdx = vaultSection.indexOf("compact");
 
 	s.check(
-		authCheckIdx < compactHandlerIdx,
+		vaultDispatch >= 0 && authCheckIdx >= 0 && compactHandlerIdx > authCheckIdx,
 		"auth check comes before compact handler in vault routing",
 	);
 }

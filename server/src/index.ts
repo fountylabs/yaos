@@ -5,7 +5,7 @@ import {
 	canonicalRepoForSetup,
 	getAuthStateCached,
 	getCapabilities,
-	getHttpAuthToken,
+	getYaosToken,
 	getStoredServerConfigCached,
 	handleClaimRoute,
 	handleUpdateMetadataRoute,
@@ -13,7 +13,9 @@ import {
 	rejectUnauthorizedVaultRequest,
 	supportsBuckets,
 } from "./routes/auth";
+import { ACCESS_AUTH_MODE, LEGACY_AUTH_MODE, admitAccess, verifyOwnerMutation } from "./routes/access";
 import { handleBlobRoute } from "./routes/blobs";
+import { forwardExchange } from "./routes/exchange";
 import { corsPreflight, html, json, withCors } from "./routes/http";
 import { handleSnapshotRoute } from "./routes/snapshots";
 import { handleSyncSocketRoute, parseSyncPath } from "./routes/syncSocket";
@@ -32,7 +34,7 @@ const LOG_PREFIX = "[yaos-sync:worker]";
 // recognises as valid YAOS routes.  Junk paths (/wp-login.php, /favicon.ico,
 // /random-garbage) never reach the DO.
 //
-// Vault resource whitelist: only the four known resources can proceed to auth.
+// Vault resource whitelist: only known resources can proceed to auth.
 // /vault/:id/<anything-else> is classified as not-found here, before any
 // YAOS_CONFIG or YAOS_SYNC access, so vault-shaped scanner traffic (/vault/foo/
 // probe, /vault/foo/wp-login.php) is as cheap as a plain unknown path.
@@ -52,7 +54,7 @@ type WorkerRoute =
  * The complete set of vault sub-resources the server actually handles.
  * Anything outside this set returns not-found before auth — zero DO access.
  */
-const VALID_VAULT_RESOURCES = new Set(["auth", "debug", "blobs", "snapshots"]);
+const VALID_VAULT_RESOURCES = new Set(["auth", "debug", "blobs", "snapshots", "sync"]);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SECURITY / BILLING INVARIANT — route classifier duplication is intentional
@@ -129,6 +131,9 @@ function isKnownVaultRouteShape(method: string, resource: string, rest: string[]
 		case "auth":
 			return method === "POST" && rest.length === 1 && rest[0] === "ticket";
 
+		case "sync":
+			return method === "POST" && rest.length === 1 && rest[0] === "exchange";
+
 		case "debug":
 			if (method === "GET" && rest.length === 1 && rest[0] === "recent") return true;
 			if (method === "POST" && rest.length === 1 && rest[0] === "compact") return true;
@@ -191,12 +196,19 @@ function classifyWorkerRoute(req: Request, url: URL): WorkerRoute {
 	// parseSyncPath MUST run before parseVaultPath.  /vault/sync/:vaultId
 	// would otherwise be misread as vaultId="sync", resource=:vaultId and then
 	// rejected by the resource whitelist as not-found.
-	const syncRoute = parseSyncPath(url.pathname);
+	let syncRoute: ReturnType<typeof parseSyncPath>;
+	let vaultRoute: ReturnType<typeof parseVaultPath>;
+	try {
+		syncRoute = parseSyncPath(url.pathname);
+		vaultRoute = syncRoute ? null : parseVaultPath(url.pathname);
+	} catch (error) {
+		if (!(error instanceof URIError)) throw error;
+		return { kind: "not-found" };
+	}
 	if (syncRoute) {
 		return { kind: "sync-socket", vaultId: syncRoute.vaultId };
 	}
 
-	const vaultRoute = parseVaultPath(url.pathname);
 	if (vaultRoute && vaultRoute.resource !== null) {
 		// Resource whitelist: unknown resources 404 before auth.
 		if (!VALID_VAULT_RESOURCES.has(vaultRoute.resource)) {
@@ -206,6 +218,10 @@ function classifyWorkerRoute(req: Request, url: URL): WorkerRoute {
 		// auth.  POST /debug/recent, GET /debug/evil, GET /auth/random, etc. are
 		// structurally invalid and must not touch YAOS_CONFIG or YAOS_SYNC.
 		if (!isKnownVaultRouteShape(req.method, vaultRoute.resource, vaultRoute.rest)) {
+			return { kind: "not-found" };
+		}
+		if (vaultRoute.resource === "sync" && (!/^\/vault\/[^/]+\/sync\/exchange$/.test(url.pathname) ||
+			/[/\\]/.test(vaultRoute.vaultId) || Array.from(vaultRoute.vaultId).some((letter) => letter.charCodeAt(0) < 32) || vaultRoute.vaultId.length > 180)) {
 			return { kind: "not-found" };
 		}
 		return {
@@ -321,6 +337,14 @@ function getConfigFromAuthState(authState: AuthStateCached): StoredServerConfig 
 }
 
 async function handleCapabilities(req: Request, env: Env, authState: AuthStateCached): Promise<Response> {
+	const includePrivateUpdateMetadata = authState.claimed
+		&& await isAuthorized(authState, getYaosToken(req, env));
+	if (env.YAOS_AUTH_MODE === ACCESS_AUTH_MODE && !includePrivateUpdateMetadata) {
+		return authState.claimed
+			? json({ error: "yaos_token_rejected" }, 403)
+			: json({ error: "unclaimed" }, 503);
+	}
+
 	// Prefer the config already carried in the AuthState (populated by
 	// getAuthStateCached in claim/unclaimed modes — zero extra DO calls).
 	let config = getConfigFromAuthState(authState);
@@ -335,8 +359,6 @@ async function handleCapabilities(req: Request, env: Env, authState: AuthStateCa
 		}
 	}
 
-	const includePrivateUpdateMetadata = authState.claimed
-		&& await isAuthorized(authState, getHttpAuthToken(req));
 	return json(getCapabilities(authState, env, config, { includePrivateUpdateMetadata }));
 }
 
@@ -349,90 +371,131 @@ const worker = {
 		const route = classifyWorkerRoute(req, url);
 		const isWebSocket = req.headers.get("upgrade")?.toLowerCase() === "websocket";
 		const cfRay = req.headers.get("cf-ray");
+		const legacy = env.YAOS_AUTH_MODE === LEGACY_AUTH_MODE;
+		const cors = (response: Response): Response => {
+			if (legacy) return withCors(response);
+			const origin = req.headers.get("Origin");
+			const allowed = origin && origin !== "null" && (
+				origin === env.YAOS_PUBLIC_ORIGIN ||
+				env.YAOS_CORS_ORIGINS?.split(",").some((entry) => entry.trim() === origin)
+			);
+			return allowed ? withCors(response, origin) : response;
+		};
 
 		// Unknown routes 404 immediately — no YAOS_CONFIG, no YAOS_SYNC.
 		// This is the primary fix for issue #40: scanner/probe traffic no longer
 		// wakes Durable Objects.
-		if (route.kind === "cors-preflight") {
+		if (route.kind === "cors-preflight" && legacy) {
 			const response = corsPreflight();
 			logWorkerRequest({ route, method: req.method, status: response.status, durationMs: Date.now() - start, auth: "skipped", isWebSocket, cfRay });
 			return response;
 		}
 
 		if (route.kind === "not-found") {
-			const response = withCors(json({ error: "not found" }, 404));
+			const response = cors(json({ error: legacy ? "not found" : "not_found" }, 404));
 			logWorkerRequest({ route, method: req.method, status: 404, durationMs: Date.now() - start, auth: "skipped", isWebSocket, cfRay });
 			return response;
 		}
 
-		// Only recognised routes reach this point.
-		const authState = await getAuthStateCached(env);
-		let response: Response;
-
-		if (route.kind === "home") {
-			const body = authState.claimed
-				? renderRunningPage({
-					host: url.origin,
-					authMode: authState.mode,
-					attachments: supportsBuckets(env),
-					snapshots: supportsBuckets(env),
-				})
-				: renderSetupPage({
-					host: url.origin,
-					deployRepo: canonicalRepoForSetup(env),
-				});
-			response = html(body);
-		} else if (route.kind === "mobile-setup") {
-			response = html(
-				renderMobileSetupPage({
-					host: url.origin,
-					deployRepo: canonicalRepoForSetup(env),
-				}),
-			);
-		} else if (route.kind === "capabilities") {
-			response = withCors(await handleCapabilities(req, env, authState));
-		} else if (route.kind === "claim") {
-			response = await handleClaimRoute(req, env, authState);
-		} else if (route.kind === "update-metadata") {
-			response = withCors(await handleUpdateMetadataRoute(req, env, authState));
-		} else if (route.kind === "sync-socket") {
-			response = await handleSyncSocketRoute(req, env, authState, route.vaultId);
-		} else {
-			// route.kind === "vault"
-			const { vaultId, resource, rest } = route;
-
-			const authFailure = await rejectAndLogUnauthorizedVaultRequest(req, env, authState, vaultId);
-			if (authFailure) {
-				response = withCors(authFailure);
-			} else if (resource === "debug" && req.method === "GET" && rest[0] === "recent") {
-				const census = new URL(req.url).searchParams.get("census") === "1";
-				response = withCors(await fetchVaultDebug(env, vaultId, census));
-			} else if (resource === "debug" && req.method === "POST" && rest[0] === "compact") {
-				response = withCors(await compactVault(env, vaultId));
-			} else if (resource === "auth" && rest[0] === "ticket" && req.method === "POST") {
-				response = withCors(await handleTicketRoute(req, authState, vaultId, json, env));
-			} else if (resource === "blobs") {
-				response = withCors(await handleBlobRoute(env, vaultId, req, rest, json));
-			} else if (resource === "snapshots") {
-				response = withCors(await handleSnapshotRoute(env, vaultId, req, rest, json, {
-					fetchVaultDocument,
-					recordVaultTrace,
-				}));
-			} else {
-				response = withCors(json({ error: "not found" }, 404));
+		let access: Exclude<Awaited<ReturnType<typeof admitAccess>>, Response> | undefined;
+		if (!legacy) {
+			const admitted = await admitAccess(req, url, env);
+			if (admitted instanceof Response) return cors(admitted);
+			access = admitted;
+			if (route.kind === "sync-socket" || (route.kind === "vault" && route.resource === "auth")) {
+				return cors(json({ error: "update_required" }, 409));
 			}
+			const ownerPage = route.kind === "home";
+			const ownerMutation = route.kind === "claim" || route.kind === "update-metadata" ||
+				(route.kind === "vault" && route.resource === "debug" && req.method === "POST");
+			if ((ownerPage || ownerMutation) && !access.owner) {
+				return cors(json({ error: "permission_denied" }, 403));
+			}
+			if (ownerMutation) {
+				const rejection = verifyOwnerMutation(req, url.origin, route.kind !== "vault");
+				if (rejection) return cors(rejection);
+			}
+		} else if (route.kind === "vault" && route.resource === "sync") {
+			return cors(json({ error: "update_required" }, 409));
 		}
+		if (route.kind === "cors-preflight") return cors(new Response(null, { status: 204 }));
 
-		logWorkerRequest({
-			route,
-			method: req.method,
-			status: response.status,
-			durationMs: Date.now() - start,
-			auth: authState.mode,
-			isWebSocket,
-			cfRay,
-		});
-		return response;
+		try {
+			const authState = await getAuthStateCached(env);
+			let response: Response;
+
+			if (route.kind === "home") {
+				const body = authState.claimed
+					? renderRunningPage({
+						host: url.origin,
+						authMode: authState.mode,
+						attachments: supportsBuckets(env),
+						snapshots: supportsBuckets(env),
+					})
+					: renderSetupPage({
+						host: url.origin,
+						deployRepo: canonicalRepoForSetup(env),
+						accessMode: !!access,
+					});
+				response = html(body);
+			} else if (route.kind === "mobile-setup") {
+				response = html(
+					renderMobileSetupPage({
+						host: url.origin,
+						deployRepo: canonicalRepoForSetup(env),
+						accessMode: !!access,
+					}),
+				);
+			} else if (route.kind === "capabilities") {
+				response = cors(await handleCapabilities(req, env, authState));
+			} else if (route.kind === "claim") {
+				response = cors(await handleClaimRoute(req, env, authState));
+			} else if (route.kind === "update-metadata") {
+				response = cors(await handleUpdateMetadataRoute(req, env, authState));
+			} else if (route.kind === "sync-socket") {
+				response = await handleSyncSocketRoute(req, env, authState, route.vaultId);
+			} else {
+				// route.kind === "vault"
+				const { vaultId, resource, rest } = route;
+
+				const authFailure = await rejectAndLogUnauthorizedVaultRequest(req, env, authState, vaultId);
+				if (authFailure) {
+					response = cors(authFailure);
+				} else if (resource === "sync" && access) {
+					response = cors(await forwardExchange(req, env, vaultId, access));
+				} else if (resource === "debug" && req.method === "GET" && rest[0] === "recent") {
+					const census = new URL(req.url).searchParams.get("census") === "1";
+					response = cors(await fetchVaultDebug(env, vaultId, census));
+				} else if (resource === "debug" && req.method === "POST" && rest[0] === "compact") {
+					response = cors(await compactVault(env, vaultId));
+				} else if (resource === "auth" && rest[0] === "ticket" && req.method === "POST") {
+					response = cors(await handleTicketRoute(req, authState, vaultId, json, env));
+				} else if (resource === "blobs") {
+					response = cors(await handleBlobRoute(env, vaultId, req, rest, json));
+				} else if (resource === "snapshots") {
+					response = cors(await handleSnapshotRoute(env, vaultId, req, rest, json, {
+						fetchVaultDocument,
+						recordVaultTrace,
+					}));
+				} else {
+					response = cors(json({ error: legacy ? "not found" : "not_found" }, 404));
+				}
+			}
+
+			logWorkerRequest({
+				route,
+				method: req.method,
+				status: response.status,
+				durationMs: Date.now() - start,
+				auth: authState.mode,
+				isWebSocket,
+				cfRay,
+			});
+			return response;
+		} catch (error) {
+			if (legacy) throw error;
+			return cors(json({ error: "storage_unavailable" }, 503));
+		}
 	},
 };
 

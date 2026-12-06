@@ -3,6 +3,12 @@ import type { StoredServerConfig } from "../config";
 
 export interface Env {
 	SYNC_TOKEN?: string;
+	YAOS_AUTH_MODE?: string;
+	YAOS_PUBLIC_ORIGIN?: string;
+	YAOS_ACCESS_TEAM_DOMAIN?: string;
+	YAOS_ACCESS_AUD?: string;
+	YAOS_ACCESS_OWNER_EMAILS?: string;
+	YAOS_CORS_ORIGINS?: string;
 	YAOS_CANONICAL_REPO?: string;
 	YAOS_SYNC: DurableObjectNamespace<VaultSyncServer>;
 	YAOS_CONFIG: DurableObjectNamespace;

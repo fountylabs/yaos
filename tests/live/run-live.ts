@@ -151,6 +151,8 @@ async function main() {
 			// post-expiry reconnect to be exercised in seconds, not 5 minutes.
 			"--var",
 			"YAOS_TICKET_TTL_MS:8000",
+			"--var",
+			"YAOS_AUTH_MODE:legacy-yaos",
 		],
 		{
 			cwd: resolve("server"),
